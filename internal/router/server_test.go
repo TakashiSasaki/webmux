@@ -79,6 +79,12 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		}
 		mcp.AddTool(s, &mcp.Tool{Name: "searxng_search", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in inT) (*mcp.CallToolResult, any, error) {
 			searxCalls.Add(1)
+			searchOutcome := "success"
+			var warns []string
+			if strings.Contains(in.Query, "partial") {
+				searchOutcome = "partial"
+				warns = []string{"duckduckgo web failed"}
+			}
 			b, _ := json.Marshal(map[string]any{
 				"query":   in.Query,
 				"engines": in.Engines,
@@ -88,6 +94,8 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 				"search_info": map[string]any{
 					"selection_mode": "japanese_web_profile",
 					"cache_status":   "MISS",
+					"outcome":        searchOutcome,
+					"warnings":       warns,
 				},
 			})
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
@@ -232,6 +240,21 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 			})
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
 		})
+		type crawlIn struct {
+			URLs []string `json:"urls"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "crawl", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, _ crawlIn) (*mcp.CallToolResult, any, error) {
+			b, _ := json.Marshal(map[string]any{
+				"partial_failure": true,
+				"succeeded_count": 1,
+				"failed_count":    1,
+				"results": []map[string]any{
+					{"url": "https://example.com/ok", "success": true, "status_code": 200},
+					{"url": "https://example.com/404", "success": false, "status_code": 404, "error": "target_not_found"},
+				},
+			})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+		})
 		type docIn struct {
 			DocumentID string `json:"document_id"`
 			Offset     int    `json:"offset,omitempty"`
@@ -334,12 +357,25 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		t.Fatalf("expected Yahoo operator warning on scope=web: %s", resWarn.Content[0].(*mcp.TextContent).Text)
 	}
 
+	// Case A3: SearXNG search_info.outcome='partial' propagates to routing.outcome='partial'.
+	resSearchPartial, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_search",
+		Arguments: map[string]any{"query": "partial engine test", "scope": "web"},
+	})
+	if err != nil || resSearchPartial.IsError {
+		t.Fatalf("webmux_search partial failed: err=%v", err)
+	}
+	partialSearchTxt := resSearchPartial.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(partialSearchTxt, `"outcome": "partial"`) || !strings.Contains(partialSearchTxt, "duckduckgo web failed") {
+		t.Fatalf("expected partial outcome and warning propagated in webmux_search: %s", partialSearchTxt)
+	}
+
 	// Case B: English-only query defaults to SearXNG only.
 	_, err = sess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "webmux_search",
 		Arguments: map[string]any{"query": "golang context cancellation"},
 	})
-	if err != nil || searxCalls.Load() != 3 || yahooCalls.Load() != 1 {
+	if err != nil || searxCalls.Load() != 4 || yahooCalls.Load() != 1 {
 		t.Fatalf("expected English query to call SearXNG only; searx=%d yahoo=%d err=%v", searxCalls.Load(), yahooCalls.Load(), err)
 	}
 
@@ -385,6 +421,21 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	batchTxt := resBatch.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(batchTxt, `"outcome": "partial"`) || !strings.Contains(batchTxt, `"failed_targets"`) {
 		t.Fatalf("expected partial outcome and failed_targets in batch response: %s", batchTxt)
+	}
+
+	// Case C3b: Plain-web batch (crawl) partial failure populates routing.outcome='partial' and failed_targets.
+	resCrawlBatch, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"targets": []string{"https://example.com/ok", "https://example.com/404"}},
+	})
+	if err != nil || resCrawlBatch.IsError {
+		t.Fatalf("expected allPlainWeb partial batch to return isError=false: err=%v res=%#v", err, resCrawlBatch)
+	}
+	crawlBatchTxt := resCrawlBatch.Content[0].(*mcp.TextContent).Text
+	for _, want := range []string{`"outcome": "partial"`, `"succeeded_count": 1`, `"failed_count": 1`, `"https://example.com/404": "target_not_found"`} {
+		if !strings.Contains(crawlBatchTxt, want) {
+			t.Fatalf("expected %s in allPlainWeb batch response: %s", want, crawlBatchTxt)
+		}
 	}
 
 	// Case C4: detail='outline' returns both headings and lead_excerpt.

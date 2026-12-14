@@ -1,11 +1,14 @@
 package router
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/TakashiSasaki/webmux/internal/upstream"
 )
 
 // TargetKind describes the classified type of a webmux_read target.
@@ -327,6 +330,8 @@ type responseProvenance struct {
 	CacheStatus   string
 	RetrievedAt   string
 	SelectionMode string
+	SearchOutcome string
+	Warnings      []string
 	TotalChars    *int
 	HasMore       *bool
 	NextOffset    *int
@@ -375,6 +380,20 @@ func extractProvenance(data any) responseProvenance {
 		if p.SelectionMode == "" {
 			if s, ok := sm["selection_mode"].(string); ok && s != "" {
 				p.SelectionMode = s
+			}
+		}
+		if p.SearchOutcome == "" {
+			if s, ok := sm["outcome"].(string); ok && s != "" {
+				p.SearchOutcome = s
+			}
+		}
+		if len(p.Warnings) == 0 {
+			if ws, ok := sm["warnings"].([]any); ok {
+				for _, w := range ws {
+					if s, ok := w.(string); ok && s != "" {
+						p.Warnings = append(p.Warnings, s)
+					}
+				}
 			}
 		}
 	}
@@ -470,6 +489,11 @@ func asInt(v any) (int, bool) {
 		return int(n), true
 	case float64:
 		return int(n), true
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+		return 0, false
 	default:
 		return 0, false
 	}
@@ -558,4 +582,65 @@ func normalizeXScraperMarkdown(data any) any {
 	s = strings.ReplaceAll(s, "use max_replies=", "use max_items=")
 	s = strings.ReplaceAll(s, "use refresh=true", "use force_refresh=true")
 	return s
+}
+
+func extractCrawlBatchMeta(data any, totalURLs int, durationMs int64) RoutingMeta {
+	meta := RoutingMeta{
+		TargetKind:        TargetWebURL,
+		BackendsQueried:   []upstream.BackendName{upstream.BackendCrawl4AI},
+		BackendsSucceeded: []upstream.BackendName{upstream.BackendCrawl4AI},
+		BatchCount:        totalURLs,
+		SucceededCount:    totalURLs,
+		Outcome:           "success",
+		DurationMs:        durationMs,
+	}
+	m, ok := data.(map[string]any)
+	if !ok || m == nil {
+		return meta
+	}
+	if n, ok := asInt(m["succeeded_count"]); ok {
+		meta.SucceededCount = n
+	}
+	if n, ok := asInt(m["failed_count"]); ok {
+		meta.FailedCount = n
+	}
+	partial, _ := m["partial_failure"].(bool)
+	failedTargets := make(map[string]string)
+	if results, ok := m["results"].([]any); ok {
+		for _, item := range results {
+			rm, ok := item.(map[string]any)
+			if !ok || rm == nil {
+				continue
+			}
+			succ, hasSucc := rm["success"].(bool)
+			errMsg, _ := rm["error"].(string)
+			statusCode, _ := asInt(rm["status_code"])
+			if (hasSucc && !succ) || errMsg != "" || statusCode >= 400 {
+				u, _ := rm["url"].(string)
+				if u == "" {
+					u = "unknown_url"
+				}
+				if errMsg == "" {
+					if statusCode >= 400 {
+						errMsg = fmt.Sprintf("HTTP %d", statusCode)
+					} else {
+						errMsg = "crawl failed"
+					}
+				}
+				failedTargets[u] = errMsg
+			}
+		}
+	}
+	if len(failedTargets) > 0 {
+		meta.FailedTargets = failedTargets
+		if meta.FailedCount == 0 {
+			meta.FailedCount = len(failedTargets)
+		}
+	}
+	if meta.SucceededCount == 0 && meta.FailedCount > 0 {
+		meta.Outcome = "error"
+	} else if partial || meta.FailedCount > 0 {
+		meta.Outcome = "partial"
+	}
+	return meta
 }

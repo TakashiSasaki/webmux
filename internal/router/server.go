@@ -418,7 +418,7 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	failed := make(map[string]string)
 	resp := make(map[string]any)
 
-	var cacheStatus, retrievedAt, selectionMode, nextCursor string
+	var cacheStatus, retrievedAt, selectionMode, searchOutcome, nextCursor string
 	var hasMore *bool
 
 	if runWeb {
@@ -439,6 +439,10 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 			if prov.SelectionMode != "" {
 				selectionMode = prov.SelectionMode
 			}
+			if prov.SearchOutcome != "" {
+				searchOutcome = prov.SearchOutcome
+			}
+			warnings = append(warnings, prov.Warnings...)
 		}
 	}
 
@@ -469,7 +473,7 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	if len(succeeded) == 0 {
 		outcome = "error"
 		isErr = true
-	} else if len(failed) > 0 {
+	} else if len(failed) > 0 || searchOutcome == "partial" {
 		outcome = "partial"
 	}
 
@@ -555,16 +559,11 @@ func (rt *Router) handleRead(ctx context.Context, _ *mcp.CallToolRequest, in Rea
 				"error": msg,
 			}, true)
 		}
+		batchMeta := extractCrawlBatchMeta(out.Data, len(urls), time.Since(start).Milliseconds())
 		return jsonToolResult(map[string]any{
-			"routing": RoutingMeta{
-				TargetKind:        TargetWebURL,
-				BackendsQueried:   []upstream.BackendName{upstream.BackendCrawl4AI},
-				BackendsSucceeded: []upstream.BackendName{upstream.BackendCrawl4AI},
-				Outcome:           "success",
-				DurationMs:        time.Since(start).Milliseconds(),
-			},
-			"batch": out.Data,
-		}, false)
+			"routing": batchMeta,
+			"batch":   out.Data,
+		}, batchMeta.Outcome == "error")
 	}
 
 	// Mixed targets (e.g. X post URL + Web article URL): read concurrently with bounded parallelism.
