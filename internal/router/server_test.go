@@ -1,0 +1,328 @@
+package router_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/TakashiSasaki/webmux/internal/router"
+	"github.com/TakashiSasaki/webmux/internal/upstream"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func TestClassificationAndNormalization(t *testing.T) {
+	if !router.ShouldIncludeRealtime("東京の天気 速報") {
+		t.Errorf("expected Japanese query to include realtime")
+	}
+	if !router.ShouldIncludeRealtime("openai #gpt6 release") {
+		t.Errorf("expected hashtag query to include realtime")
+	}
+	if router.ShouldIncludeRealtime("rust tokio spawn blocking lifetime error") {
+		t.Errorf("expected plain English technical query to skip realtime by default")
+	}
+
+	engines := router.NormalizeSearXNGEngines([]string{"duckduckgo", "bing", "!ddg"})
+	if len(engines) != 2 || engines[0] != "duckduckgo web" || engines[1] != "bing" {
+		t.Fatalf("unexpected normalized engines: %#v", engines)
+	}
+
+	docID := strings.Repeat("a1b2c3d4", 8)
+	ctDoc, err := router.ClassifyTarget(docID)
+	if err != nil || ctDoc.Kind != router.TargetDocumentID || ctDoc.DocumentID != docID {
+		t.Fatalf("document_id classification failed: %+v, err=%v", ctDoc, err)
+	}
+
+	ctStatus, err := router.ClassifyTarget("https://twitter.com/example_user/status/1899999999999999999?s=20")
+	if err != nil || ctStatus.Kind != router.TargetXStatus || ctStatus.TweetID != "1899999999999999999" {
+		t.Fatalf("x_status classification failed: %+v, err=%v", ctStatus, err)
+	}
+
+	ctProfile, err := router.ClassifyTarget("@example_dev")
+	if err != nil || ctProfile.Kind != router.TargetXProfile || ctProfile.Handle != "example_dev" {
+		t.Fatalf("x_profile classification failed: %+v, err=%v", ctProfile, err)
+	}
+
+	ctWeb, err := router.ClassifyTarget("https://example.com/news/2026")
+	if err != nil || ctWeb.Kind != router.TargetWebURL {
+		t.Fatalf("web_url classification failed: %+v, err=%v", ctWeb, err)
+	}
+}
+
+// buildMockUpstreamServer creates an httptest.Server running a real Streamable HTTP MCP backend.
+func buildMockUpstreamServer(t *testing.T, name string, register func(*mcp.Server)) *httptest.Server {
+	t.Helper()
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		s := mcp.NewServer(&mcp.Implementation{Name: name, Version: "v0.1.0"}, nil)
+		register(s)
+		return s
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+	return httptest.NewServer(handler)
+}
+
+func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
+	var searxCalls atomic.Int32
+	var yahooCalls atomic.Int32
+	var failXScraper atomic.Bool
+
+	// 1. Mock SearXNG MCP
+	searxSrv := buildMockUpstreamServer(t, "mock-searxng", func(s *mcp.Server) {
+		type inT struct {
+			Query      string   `json:"query"`
+			MaxResults int      `json:"max_results,omitempty"`
+			Engines    []string `json:"engines,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "searxng_search", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in inT) (*mcp.CallToolResult, any, error) {
+			searxCalls.Add(1)
+			b, _ := json.Marshal(map[string]any{
+				"query":   in.Query,
+				"engines": in.Engines,
+				"results": []map[string]any{
+					{"title": "Result 1", "url": "https://example.com/1"},
+				},
+			})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+		})
+		mcp.AddTool(s, &mcp.Tool{Name: "searxng_list_engines", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"engines":["bing","duckduckgo web"]}`}}}, nil, nil
+		})
+	})
+	defer searxSrv.Close()
+
+	// 2. Mock Yahoo! Realtime MCP
+	yahooSrv := buildMockUpstreamServer(t, "mock-yahoo", func(s *mcp.Server) {
+		type searchIn struct {
+			P       string `json:"p"`
+			MD      string `json:"md,omitempty"`
+			Results int    `json:"results,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "search_realtime_posts", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, any, error) {
+			yahooCalls.Add(1)
+			b, _ := json.Marshal(map[string]any{
+				"query": in.P,
+				"posts": []map[string]any{
+					{
+						"id":               "1900000000000000123",
+						"user_screen_name": "news_jp",
+						"text":             "速報記事 https://example.jp/breaking",
+					},
+				},
+			})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+		})
+		type detailIn struct {
+			TweetID string `json:"tweet_id"`
+			Results int    `json:"results,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "get_realtime_post_detail", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in detailIn) (*mcp.CallToolResult, any, error) {
+			b, _ := json.Marshal(map[string]any{
+				"tweet_id": in.TweetID,
+				"post":     map[string]any{"text": "Recovered from Yahoo Realtime fallback"},
+			})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+		})
+	})
+	defer yahooSrv.Close()
+
+	// 3. Mock X-Scraper MCP
+	xSrv := buildMockUpstreamServer(t, "mock-x-scraper", func(s *mcp.Server) {
+		type threadIn struct {
+			URL          string `json:"url"`
+			IncludeMedia bool   `json:"include_media,omitempty"`
+			MaxTweets    int    `json:"max_tweets,omitempty"`
+			Refresh      bool   `json:"refresh,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "read_thread", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in threadIn) (*mcp.CallToolResult, any, error) {
+			if failXScraper.Load() {
+				return nil, nil, errors.New("upstream x rate limit")
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "Unrolled thread for " + in.URL}}}, nil, nil
+		})
+		type userIn struct {
+			Handle       string `json:"handle"`
+			Count        int    `json:"count,omitempty"`
+			IncludeMedia bool   `json:"include_media,omitempty"`
+			Refresh      bool   `json:"refresh,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "read_user", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in userIn) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"handle":"` + in.Handle + `","bio":"Engineer"}`}}}, nil, nil
+		})
+		mcp.AddTool(s, &mcp.Tool{Name: "read_user_timeline", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in userIn) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `[{"text":"hello from ` + in.Handle + `"}]`}}}, nil, nil
+		})
+		type mediaIn struct {
+			URL          string `json:"url,omitempty"`
+			ImageURL     string `json:"image_url,omitempty"`
+			Lang         string `json:"lang,omitempty"`
+			PhotoIndex   int    `json:"photo_index,omitempty"`
+			IncludeImage bool   `json:"include_image,omitempty"`
+			InlineImages bool   `json:"inline_images,omitempty"`
+			Refresh      bool   `json:"refresh,omitempty"`
+			OutputDir    string `json:"output_dir,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "analyze_media", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mediaIn) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"ocr_text":"extracted text"}`}}}, nil, nil
+		})
+		mcp.AddTool(s, &mcp.Tool{Name: "download_media", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mediaIn) (*mcp.CallToolResult, any, error) {
+			if in.OutputDir != "" {
+				t.Errorf("security violation: output_dir must never be forwarded")
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"media":[{"url":"https://pbs.twimg.com/media/1.jpg"}]}`}}}, nil, nil
+		})
+	})
+	defer xSrv.Close()
+
+	// 4. Mock Crawl4AI MCP
+	crawlSrv := buildMockUpstreamServer(t, "mock-crawl4ai", func(s *mcp.Server) {
+		type mdIn struct {
+			URL string `json:"url"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "md", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mdIn) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"markdown":"# Article Title","source_url":"` + in.URL + `"}`}}}, nil, nil
+		})
+		type docIn struct {
+			DocumentID string `json:"document_id"`
+			Offset     int    `json:"offset,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "read_document", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in docIn) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"document_id":"` + in.DocumentID + `","content":"page 2"}`}}}, nil, nil
+		})
+	})
+	defer crawlSrv.Close()
+
+	// Build webmux HTTP server connected to all 4 mock backends.
+	pool := upstream.NewPool(upstream.Config{
+		SearXNGURL:       searxSrv.URL,
+		YahooRealtimeURL: yahooSrv.URL,
+		XScraperURL:      xSrv.URL,
+		Crawl4AIURL:      crawlSrv.URL,
+		DefaultTimeout:   5 * time.Second,
+	})
+	defer func() { _ = pool.Close() }()
+
+	rt, err := router.NewRouter(pool)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	httpHandler, err := rt.NewHTTPHandler()
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	muxSrv := httptest.NewServer(httpHandler)
+	defer muxSrv.Close()
+
+	// Verify /healthz and HEAD /mcp.
+	hResp, err := http.Get(muxSrv.URL + "/healthz")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz failed: status=%v err=%v", hResp, err)
+	}
+	_ = hResp.Body.Close()
+
+	headReq, _ := http.NewRequest(http.MethodHead, muxSrv.URL+"/mcp", nil)
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil || headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /mcp failed: status=%v err=%v", headResp, err)
+	}
+	_ = headResp.Body.Close()
+
+	// Connect a real MCP client to webmux /mcp.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-agent", Version: "1.0"}, nil)
+	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             muxSrv.URL + "/mcp",
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect to webmux: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// Verify exactly 3 tools are exposed.
+	toolsRes, err := sess.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(toolsRes.Tools) != 3 {
+		t.Fatalf("expected 3 unified tools, got %d", len(toolsRes.Tools))
+	}
+
+	// Case A: Japanese query triggers parallel SearXNG + Yahoo! Realtime fan-out and URL extraction.
+	resSearchJP, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "webmux_search",
+		Arguments: map[string]any{
+			"query":   "東京 速報",
+			"engines": []string{"duckduckgo"},
+		},
+	})
+	if err != nil || resSearchJP.IsError {
+		t.Fatalf("webmux_search JP failed: err=%v res=%#v", err, resSearchJP)
+	}
+	if searxCalls.Load() != 1 || yahooCalls.Load() != 1 {
+		t.Fatalf("expected parallel fan-out (1 searx, 1 yahoo), got searx=%d yahoo=%d", searxCalls.Load(), yahooCalls.Load())
+	}
+	txtJP := resSearchJP.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(txtJP, "https://example.jp/breaking") || !strings.Contains(txtJP, "duckduckgo web") {
+		t.Fatalf("expected extracted URL and normalized duckduckgo web in response: %s", txtJP)
+	}
+
+	// Case B: English-only query defaults to SearXNG only.
+	_, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_search",
+		Arguments: map[string]any{"query": "golang context cancellation"},
+	})
+	if err != nil || searxCalls.Load() != 2 || yahooCalls.Load() != 1 {
+		t.Fatalf("expected English query to call SearXNG only; searx=%d yahoo=%d err=%v", searxCalls.Load(), yahooCalls.Load(), err)
+	}
+
+	// Case C: X status read fails on X-Scraper -> automatically falls back to Yahoo! Realtime!
+	failXScraper.Store(true)
+	resFallback, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": "https://x.com/news_jp/status/1900000000000000123"},
+	})
+	if err != nil || resFallback.IsError {
+		t.Fatalf("expected automatic Yahoo Realtime fallback to succeed, got err=%v res=%#v", err, resFallback)
+	}
+	fbText := resFallback.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(fbText, `"fallback_used": true`) || !strings.Contains(fbText, "Recovered from Yahoo Realtime fallback") {
+		t.Fatalf("expected fallback_used=true and Yahoo payload, got: %s", fbText)
+	}
+
+	// Case D: @handle combines profile + timeline in parallel.
+	resProfile, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": "@gopher"},
+	})
+	if err != nil || resProfile.IsError {
+		t.Fatalf("webmux_read @gopher failed: err=%v", err)
+	}
+	profText := resProfile.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(profText, `"profile"`) || !strings.Contains(profText, `"timeline"`) {
+		t.Fatalf("expected combined profile and timeline, got: %s", profText)
+	}
+
+	// Case E: document_id routes to Crawl4AI read_document; Web URL routes to Crawl4AI md.
+	docID := strings.Repeat("abcdef01", 8)
+	resDoc, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": docID, "offset": 1000},
+	})
+	if err != nil || resDoc.IsError || !strings.Contains(resDoc.Content[0].(*mcp.TextContent).Text, "page 2") {
+		t.Fatalf("webmux_read document_id failed: err=%v res=%#v", err, resDoc)
+	}
+
+	// Case F: webmux_inspect OCR and media.
+	resInspect, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_inspect",
+		Arguments: map[string]any{"url": "https://example.com/chart.png", "mode": "ocr", "lang": "jpn+eng"},
+	})
+	if err != nil || resInspect.IsError || !strings.Contains(resInspect.Content[0].(*mcp.TextContent).Text, "extracted text") {
+		t.Fatalf("webmux_inspect ocr failed: err=%v res=%#v", err, resInspect)
+	}
+}

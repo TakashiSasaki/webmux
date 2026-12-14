@@ -1,0 +1,5 @@
+/bin/
+/webmux
+*.test
+*.out
+.env
