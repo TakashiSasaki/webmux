@@ -180,10 +180,25 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	// 4. Mock Crawl4AI MCP
 	crawlSrv := buildMockUpstreamServer(t, "mock-crawl4ai", func(s *mcp.Server) {
 		type mdIn struct {
-			URL string `json:"url"`
+			URL        string `json:"url"`
+			Query      string `json:"query,omitempty"`
+			FilterType string `json:"filter_type,omitempty"`
 		}
 		mcp.AddTool(s, &mcp.Tool{Name: "md", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mdIn) (*mcp.CallToolResult, any, error) {
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"markdown":"# Article Title","source_url":"` + in.URL + `"}`}}}, nil, nil
+			if strings.Contains(in.URL, "fail") {
+				return nil, nil, errors.New("404 not found")
+			}
+			b, _ := json.Marshal(map[string]any{
+				"markdown":     "# Article Title",
+				"source_url":   in.URL,
+				"filter_type":  in.FilterType,
+				"total_chars":  25000,
+				"has_more":     true,
+				"next_offset":  10000,
+				"cache_status": "hit",
+				"cached_at":    "2026-12-14T10:00:00Z",
+			})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
 		})
 		type docIn struct {
 			DocumentID string `json:"document_id"`
@@ -267,8 +282,23 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		t.Fatalf("expected parallel fan-out (1 searx, 1 yahoo), got searx=%d yahoo=%d", searxCalls.Load(), yahooCalls.Load())
 	}
 	txtJP := resSearchJP.Content[0].(*mcp.TextContent).Text
-	if !strings.Contains(txtJP, "https://example.jp/breaking") || !strings.Contains(txtJP, "duckduckgo web") {
-		t.Fatalf("expected extracted URL and normalized duckduckgo web in response: %s", txtJP)
+	if !strings.Contains(txtJP, "https://example.jp/breaking") ||
+		!strings.Contains(txtJP, "duckduckgo web") ||
+		!strings.Contains(txtJP, `"discovered_sources"`) ||
+		!strings.Contains(txtJP, `"domain": "example.jp"`) {
+		t.Fatalf("expected extracted URL, discovered_sources, and normalized duckduckgo web in response: %s", txtJP)
+	}
+
+	// Case A2: Yahoo operator with scope='web' emits syntax warning.
+	resWarn, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_search",
+		Arguments: map[string]any{"query": "ID:news_jp outage", "scope": "web"},
+	})
+	if err != nil || resWarn.IsError {
+		t.Fatalf("webmux_search syntax warning test failed: err=%v", err)
+	}
+	if !strings.Contains(resWarn.Content[0].(*mcp.TextContent).Text, "ID:/URL:") {
+		t.Fatalf("expected Yahoo operator warning on scope=web: %s", resWarn.Content[0].(*mcp.TextContent).Text)
 	}
 
 	// Case B: English-only query defaults to SearXNG only.
@@ -276,7 +306,7 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		Name:      "webmux_search",
 		Arguments: map[string]any{"query": "golang context cancellation"},
 	})
-	if err != nil || searxCalls.Load() != 2 || yahooCalls.Load() != 1 {
+	if err != nil || searxCalls.Load() != 3 || yahooCalls.Load() != 1 {
 		t.Fatalf("expected English query to call SearXNG only; searx=%d yahoo=%d err=%v", searxCalls.Load(), yahooCalls.Load(), err)
 	}
 
@@ -290,8 +320,38 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		t.Fatalf("expected automatic Yahoo Realtime fallback to succeed, got err=%v res=%#v", err, resFallback)
 	}
 	fbText := resFallback.Content[0].(*mcp.TextContent).Text
-	if !strings.Contains(fbText, `"fallback_used": true`) || !strings.Contains(fbText, "Recovered from Yahoo Realtime fallback") {
-		t.Fatalf("expected fallback_used=true and Yahoo payload, got: %s", fbText)
+	if !strings.Contains(fbText, `"fallback_used": true`) ||
+		!strings.Contains(fbText, `"fallback_reason"`) ||
+		!strings.Contains(fbText, "Recovered from Yahoo Realtime fallback") {
+		t.Fatalf("expected fallback_used=true, fallback_reason, and Yahoo payload, got: %s", fbText)
+	}
+
+	// Case C2: Web URL read surfaces filter_type, cache_status, retrieved_at, total_chars, has_more, next_offset in routing.
+	resWebRead, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": "https://example.com/long", "filter_type": "fit"},
+	})
+	if err != nil || resWebRead.IsError {
+		t.Fatalf("webmux_read Web URL failed: err=%v", err)
+	}
+	webTxt := resWebRead.Content[0].(*mcp.TextContent).Text
+	for _, want := range []string{`"cache_status": "hit"`, `"retrieved_at": "2026-12-14T10:00:00Z"`, `"total_chars": 25000`, `"has_more": true`, `"next_offset": 10000`, `"filter_type": "fit"`} {
+		if !strings.Contains(webTxt, want) {
+			t.Fatalf("expected %s in webmux_read response: %s", want, webTxt)
+		}
+	}
+
+	// Case C3: Mixed batch partial failure populates failed_targets and outcome='partial' in RoutingMeta.
+	resBatch, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"targets": []string{"https://example.com/ok", "https://example.com/fail"}, "query": "test"},
+	})
+	if err != nil || resBatch.IsError {
+		t.Fatalf("expected partial batch to return isError=false: err=%v res=%#v", err, resBatch)
+	}
+	batchTxt := resBatch.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(batchTxt, `"outcome": "partial"`) || !strings.Contains(batchTxt, `"failed_targets"`) {
+		t.Fatalf("expected partial outcome and failed_targets in batch response: %s", batchTxt)
 	}
 
 	// Case D: @handle combines profile + timeline in parallel.

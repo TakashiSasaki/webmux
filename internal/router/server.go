@@ -22,9 +22,9 @@ const serverInstructions = "Complementary Web and social retrieval multiplexer (
 
 const searchToolDescription = "Complementary multi-source search across SearXNG (meta-web search), Yahoo! Realtime Search (recent Japanese X/Twitter posts), and X trending topics. With scope='auto' (default), queries containing Japanese text, #hashtags, or @handles automatically query SearXNG and Yahoo! Realtime in parallel in a single turn; English-only queries default to SearXNG."
 
-const readToolDescription = "Unified reader for Web pages, PDFs, X (Twitter) posts/threads/conversations, X user profiles/@handles, or saved Crawl4AI document_ids. Automatically dispatches by target format, unrolls X threads by default, combines X profile + timeline in one call, and automatically falls back to Yahoo! Realtime Search when primary X post retrieval fails on recent Japanese posts."
+const readToolDescription = "Unified reader for Web pages, PDFs, X (Twitter) posts/threads/conversations, X user profiles/@handles, or saved Crawl4AI document_ids. Provide either 'target' (single) or 'targets' (batch). By target kind: X posts use detail ('thread' default, 'conversation', 'post'), max_items, include_media, force_refresh, and auto-fall back to Yahoo! Realtime Search on failure; @handles use detail ('auto' combines profile+timeline, 'profile', 'timeline'); Web URLs / document_ids use detail ('auto' or 'outline'), filter_type, query, section_id, offset, chunk_size, and cache_mode."
 
-const inspectToolDescription = "Specialized inspection, visual capture, media, OCR, and structured DOM extraction tool. Supports mode='ocr' (Tesseract OCR on X post images or any direct image URL), 'media' (X post image/video URLs), 'screenshot', 'pdf', 'selector' (CSS selector extraction), 'json' (JSON schema extraction), and 'html' (raw HTML chunk)."
+const inspectToolDescription = "Specialized inspection, visual capture, media, OCR, and structured DOM extraction tool. Requires 'url' and 'mode'. Mode-specific parameters: 'ocr' uses optional lang and photo_index; 'media' uses optional include_inline and force_refresh; 'screenshot' and 'pdf' use optional include_inline; 'selector' requires selector (CSS) and uses optional offset, limit, wait_for_selector, cache_mode; 'json' requires json_schema and uses optional selector (base_selector), wait_for_selector, cache_mode; 'html' uses optional offset, limit, cache_mode."
 
 // SearchInput defines arguments for webmux_search.
 type SearchInput struct {
@@ -52,6 +52,7 @@ type ReadInput struct {
 	ChunkSize    int      `json:"chunk_size,omitempty" jsonschema:"Maximum characters per chunk when reading Web pages or stored documents."`
 	MaxItems     int      `json:"max_items,omitempty" jsonschema:"Maximum tweets/replies/timeline posts to retrieve for X targets (default 20)."`
 	IncludeMedia *bool    `json:"include_media,omitempty" jsonschema:"Include media metadata on X posts/threads/timelines (default true)."`
+	FilterType   string   `json:"filter_type,omitempty" jsonschema:"Crawl4AI markdown filter for Web URLs: 'fit' (default noise-filtered), 'raw', 'bm25', or 'pruning'."`
 	CacheMode    string   `json:"cache_mode,omitempty" jsonschema:"Crawl4AI page cache mode for Web URLs: 'bypass' (default live fetch), 'enabled', 'read_only', or 'write_only'."`
 	ForceRefresh bool     `json:"force_refresh,omitempty" jsonschema:"If true, bypass cached X post/profile data or force live Web fetch."`
 }
@@ -72,7 +73,7 @@ type InspectInput struct {
 	ForceRefresh    bool           `json:"force_refresh,omitempty" jsonschema:"If true, bypass X-Scraper media cache for mode='media'."`
 }
 
-// RoutingMeta summarizes how webmux routed and resolved a unified tool call.
+// RoutingMeta summarizes how webmux routed, cached, paginated, and resolved a unified tool call.
 type RoutingMeta struct {
 	ScopeResolved     string                 `json:"scope_resolved,omitempty"`
 	TargetKind        TargetKind             `json:"target_kind,omitempty"`
@@ -81,6 +82,18 @@ type RoutingMeta struct {
 	BackendsSucceeded []upstream.BackendName `json:"backends_succeeded"`
 	BackendsFailed    map[string]string      `json:"backends_failed,omitempty"`
 	FallbackUsed      bool                   `json:"fallback_used,omitempty"`
+	FallbackReason    string                 `json:"fallback_reason,omitempty"`
+	CacheStatus       string                 `json:"cache_status,omitempty"`
+	RetrievedAt       string                 `json:"retrieved_at,omitempty"`
+	TotalChars        *int                   `json:"total_chars,omitempty"`
+	HasMore           *bool                  `json:"has_more,omitempty"`
+	NextOffset        *int                   `json:"next_offset,omitempty"`
+	NextCursor        string                 `json:"next_cursor,omitempty"`
+	HasMedia          *bool                  `json:"has_media,omitempty"`
+	BatchCount        int                    `json:"batch_count,omitempty"`
+	SucceededCount    int                    `json:"succeeded_count,omitempty"`
+	FailedCount       int                    `json:"failed_count,omitempty"`
+	FailedTargets     map[string]string      `json:"failed_targets,omitempty"`
 	Outcome           string                 `json:"outcome"`
 	Warnings          []string               `json:"warnings,omitempty"`
 	DurationMs        int64                  `json:"duration_ms"`
@@ -401,6 +414,9 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	failed := make(map[string]string)
 	resp := make(map[string]any)
 
+	var cacheStatus, retrievedAt, nextCursor string
+	var hasMore *bool
+
 	if runWeb {
 		if webErr != nil || (webOut != nil && webOut.IsError) {
 			msg := errString(webErr, webOut)
@@ -409,6 +425,13 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 		} else if webOut != nil {
 			succeeded = append(succeeded, upstream.BackendSearXNG)
 			resp["web"] = webOut.Data
+			prov := extractProvenance(webOut.Data)
+			if prov.CacheStatus != "" {
+				cacheStatus = prov.CacheStatus
+			}
+			if prov.RetrievedAt != "" {
+				retrievedAt = prov.RetrievedAt
+			}
 		}
 	}
 
@@ -420,11 +443,19 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 		} else if rtOut != nil {
 			succeeded = append(succeeded, upstream.BackendYahooRealtime)
 			resp["realtime"] = rtOut.Data
-			if urls := ExtractDiscoveredURLs(rtOut.Data, 20); len(urls) > 0 {
+			if urls, sources := ExtractDiscoveredSources(rtOut.Data, 20); len(urls) > 0 {
 				resp["discovered_urls"] = urls
+				resp["discovered_sources"] = sources
+			}
+			prov := extractProvenance(rtOut.Data)
+			if prov.NextCursor != "" {
+				nextCursor = prov.NextCursor
+				hasMore = prov.HasMore
 			}
 		}
 	}
+
+	warnings = append(warnings, DetectSearchSyntaxWarnings(query, resolvedScope)...)
 
 	outcome := "success"
 	isErr := false
@@ -439,6 +470,10 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 		ScopeResolved:     resolvedScope,
 		BackendsQueried:   queried,
 		BackendsSucceeded: succeeded,
+		CacheStatus:       cacheStatus,
+		RetrievedAt:       retrievedAt,
+		NextCursor:        nextCursor,
+		HasMore:           hasMore,
 		Outcome:           outcome,
 		Warnings:          warnings,
 		DurationMs:        time.Since(start).Milliseconds(),
@@ -542,10 +577,32 @@ func (rt *Router) handleRead(ctx context.Context, _ *mcp.CallToolRequest, in Rea
 	_ = g.Wait()
 
 	succeededCount := 0
-	for _, e := range errs {
+	failedTargets := make(map[string]string)
+	queriedSet := make(map[upstream.BackendName]bool)
+	succeededSet := make(map[upstream.BackendName]bool)
+	for i, e := range errs {
+		if rm, ok := items[i]["routing"].(RoutingMeta); ok {
+			for _, b := range rm.BackendsQueried {
+				queriedSet[b] = true
+			}
+			for _, b := range rm.BackendsSucceeded {
+				succeededSet[b] = true
+			}
+		}
 		if !e {
 			succeededCount++
+		} else if errStr, ok := items[i]["error"].(string); ok && errStr != "" {
+			failedTargets[rawTargets[i]] = errStr
+		} else {
+			failedTargets[rawTargets[i]] = "target read failed"
 		}
+	}
+	var queriedList, succeededList []upstream.BackendName
+	for b := range queriedSet {
+		queriedList = append(queriedList, b)
+	}
+	for b := range succeededSet {
+		succeededList = append(succeededList, b)
 	}
 	outcome := "success"
 	allFailed := false
@@ -556,15 +613,22 @@ func (rt *Router) handleRead(ctx context.Context, _ *mcp.CallToolRequest, in Rea
 		outcome = "partial"
 	}
 
+	batchMeta := RoutingMeta{
+		BackendsQueried:   queriedList,
+		BackendsSucceeded: succeededList,
+		BatchCount:        len(rawTargets),
+		SucceededCount:    succeededCount,
+		FailedCount:       len(rawTargets) - succeededCount,
+		Outcome:           outcome,
+		DurationMs:        time.Since(start).Milliseconds(),
+	}
+	if len(failedTargets) > 0 {
+		batchMeta.FailedTargets = failedTargets
+	}
+
 	return jsonToolResult(map[string]any{
-		"routing": map[string]any{
-			"batch_count":     len(rawTargets),
-			"succeeded_count": succeededCount,
-			"failed_count":    len(rawTargets) - succeededCount,
-			"outcome":         outcome,
-			"duration_ms":     time.Since(start).Milliseconds(),
-		},
-		"items": items,
+		"routing": batchMeta,
+		"items":   items,
 	}, allFailed)
 }
 
@@ -617,12 +681,18 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			msg := errString(callErr, out)
 			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]string{string(upstream.BackendCrawl4AI): msg}, msg, start), true
 		}
+		prov := extractProvenance(out.Data)
 		return map[string]any{
 			"target": ct,
 			"routing": RoutingMeta{
 				TargetKind:        ct.Kind,
 				BackendsQueried:   []upstream.BackendName{upstream.BackendCrawl4AI},
 				BackendsSucceeded: []upstream.BackendName{upstream.BackendCrawl4AI},
+				CacheStatus:       prov.CacheStatus,
+				RetrievedAt:       prov.RetrievedAt,
+				TotalChars:        prov.TotalChars,
+				HasMore:           prov.HasMore,
+				NextOffset:        prov.NextOffset,
 				Outcome:           "success",
 				DurationMs:        time.Since(start).Milliseconds(),
 			},
@@ -652,6 +722,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 
 		out, callErr := rt.caller.CallTool(ctx, upstream.BackendXScraper, toolName, args)
 		if callErr == nil && out != nil && !out.IsError {
+			prov := extractProvenance(out.Data)
 			return map[string]any{
 				"target": ct,
 				"routing": RoutingMeta{
@@ -659,6 +730,10 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 					Mode:              toolName,
 					BackendsQueried:   []upstream.BackendName{upstream.BackendXScraper},
 					BackendsSucceeded: []upstream.BackendName{upstream.BackendXScraper},
+					CacheStatus:       prov.CacheStatus,
+					RetrievedAt:       prov.RetrievedAt,
+					HasMore:           prov.HasMore,
+					HasMedia:          prov.HasMedia,
 					Outcome:           "success",
 					DurationMs:        time.Since(start).Milliseconds(),
 				},
@@ -678,6 +753,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			}
 			fbOut, fbErr := rt.caller.CallTool(ctx, upstream.BackendYahooRealtime, "get_realtime_post_detail", fbArgs)
 			if fbErr == nil && fbOut != nil && !fbOut.IsError {
+				prov := extractProvenance(fbOut.Data)
 				warn := fmt.Sprintf("x-scraper.%s failed (%s); recovered via yahoo-realtime.get_realtime_post_detail", toolName, primaryErr)
 				return map[string]any{
 					"target": ct,
@@ -688,6 +764,10 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 						BackendsSucceeded: []upstream.BackendName{upstream.BackendYahooRealtime},
 						BackendsFailed:    map[string]string{string(upstream.BackendXScraper): primaryErr},
 						FallbackUsed:      true,
+						FallbackReason:    primaryErr,
+						NextCursor:        prov.NextCursor,
+						HasMore:           prov.HasMore,
+						HasMedia:          prov.HasMedia,
 						Outcome:           "success",
 						Warnings:          []string{warn},
 						DurationMs:        time.Since(start).Milliseconds(),
@@ -811,6 +891,9 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 		if in.ChunkSize > 0 {
 			args["chunk_size"] = in.ChunkSize
 		}
+		if in.FilterType != "" {
+			args["filter_type"] = in.FilterType
+		}
 		if cm := effectiveCrawlCacheMode(in.CacheMode, in.ForceRefresh); cm != "" {
 			args["cache_mode"] = cm
 		}
@@ -820,6 +903,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			msg := errString(callErr, out)
 			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]string{string(upstream.BackendCrawl4AI): msg}, msg, start), true
 		}
+		prov := extractProvenance(out.Data)
 		return map[string]any{
 			"target": ct,
 			"routing": RoutingMeta{
@@ -827,6 +911,11 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 				Mode:              "md",
 				BackendsQueried:   []upstream.BackendName{upstream.BackendCrawl4AI},
 				BackendsSucceeded: []upstream.BackendName{upstream.BackendCrawl4AI},
+				CacheStatus:       prov.CacheStatus,
+				RetrievedAt:       prov.RetrievedAt,
+				TotalChars:        prov.TotalChars,
+				HasMore:           prov.HasMore,
+				NextOffset:        prov.NextOffset,
 				Outcome:           "success",
 				DurationMs:        time.Since(start).Milliseconds(),
 			},

@@ -202,18 +202,49 @@ func isXHost(host string) bool {
 	}
 }
 
-// ExtractDiscoveredURLs scans a decoded Yahoo! Realtime response payload and extracts
-// deduplicated post URLs and shared external links (capped at maxCount) so agents can
-// follow up directly with webmux_read.
-func ExtractDiscoveredURLs(data any, maxCount int) []string {
-	if data == nil || maxCount <= 0 {
+// DiscoveredSource describes an extracted URL with its domain and classified target kind.
+type DiscoveredSource struct {
+	URL    string     `json:"url"`
+	Domain string     `json:"domain"`
+	Kind   TargetKind `json:"kind"`
+}
+
+// DetectSearchSyntaxWarnings warns when Yahoo! Realtime-specific query operators are used
+// with scope='web' (SearXNG only), where those operators are not evaluated natively.
+func DetectSearchSyntaxWarnings(query string, resolvedScope string) []string {
+	if resolvedScope != "web" {
 		return nil
 	}
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil
+	}
+	lower := strings.ToLower(q)
+	if strings.Contains(lower, "id:") || strings.Contains(lower, "url:") {
+		return []string{"query contains Yahoo! Realtime operators (ID:/URL:) while scope='web' is active; use scope='realtime' or 'both' to evaluate them"}
+	}
+	return nil
+}
+
+// ExtractDiscoveredURLs scans a decoded Yahoo! Realtime response payload and extracts
+// deduplicated post URLs and shared external links (capped at maxCount).
+func ExtractDiscoveredURLs(data any, maxCount int) []string {
+	urls, _ := ExtractDiscoveredSources(data, maxCount)
+	return urls
+}
+
+// ExtractDiscoveredSources scans a decoded Yahoo! Realtime response payload and returns
+// both deduplicated URLs and structured source descriptors (url, domain, kind).
+func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSource) {
+	if data == nil || maxCount <= 0 {
+		return nil, nil
+	}
 	seen := make(map[string]bool)
-	var out []string
+	var urls []string
+	var sources []DiscoveredSource
 	add := func(u string) {
 		u = strings.TrimRight(strings.TrimSpace(u), ".,;!?)]}＞」』】")
-		if u == "" || seen[u] || len(out) >= maxCount {
+		if u == "" || len(urls) >= maxCount {
 			return
 		}
 		parsed, err := url.Parse(u)
@@ -224,12 +255,14 @@ func ExtractDiscoveredURLs(data any, maxCount int) []string {
 		if strings.HasSuffix(h, "yimg.jp") || h == "t.co" || h == "pbs.twimg.com" || h == "abs.twimg.com" || h == "video.twimg.com" {
 			return
 		}
+		kind := TargetWebURL
 		if isXHost(h) {
 			// Canonicalize X status URLs and skip bare profile tracking links in discovered_urls.
 			m := xStatusPathRe.FindStringSubmatch(parsed.Path)
 			if len(m) != 3 {
 				return
 			}
+			kind = TargetXStatus
 			if m[1] != "" {
 				u = fmt.Sprintf("https://x.com/%s/status/%s", m[1], m[2])
 			} else {
@@ -240,12 +273,17 @@ func ExtractDiscoveredURLs(data any, maxCount int) []string {
 			return
 		}
 		seen[u] = true
-		out = append(out, u)
+		urls = append(urls, u)
+		sources = append(sources, DiscoveredSource{
+			URL:    u,
+			Domain: h,
+			Kind:   kind,
+		})
 	}
 
 	var walk func(v any)
 	walk = func(v any) {
-		if len(out) >= maxCount {
+		if len(urls) >= maxCount {
 			return
 		}
 		switch val := v.(type) {
@@ -282,5 +320,97 @@ func ExtractDiscoveredURLs(data any, maxCount int) []string {
 		}
 	}
 	walk(data)
-	return out
+	return urls, sources
+}
+
+type responseProvenance struct {
+	CacheStatus string
+	RetrievedAt string
+	TotalChars  *int
+	HasMore     *bool
+	NextOffset  *int
+	NextCursor  string
+	HasMedia    *bool
+}
+
+func extractProvenance(data any) responseProvenance {
+	var p responseProvenance
+	m, ok := data.(map[string]any)
+	if !ok || m == nil {
+		return p
+	}
+
+	// Check top-level and nested search_info for cache_status / retrieved_at.
+	searchMaps := []map[string]any{m}
+	if si, ok := m["search_info"].(map[string]any); ok && si != nil {
+		searchMaps = append(searchMaps, si)
+	}
+	for _, sm := range searchMaps {
+		if p.CacheStatus == "" {
+			if s, ok := sm["cache_status"].(string); ok && s != "" {
+				p.CacheStatus = s
+			} else if cached, ok := sm["cached"].(bool); ok {
+				if cached {
+					p.CacheStatus = "HIT"
+				} else {
+					p.CacheStatus = "MISS"
+				}
+			}
+		}
+		if p.RetrievedAt == "" {
+			for _, k := range []string{"retrieved_at", "cached_at", "stored_at", "fetched_at"} {
+				if s, ok := sm[k].(string); ok && s != "" {
+					p.RetrievedAt = s
+					break
+				}
+			}
+		}
+	}
+
+	if n, ok := asInt(m["total_chars"]); ok {
+		p.TotalChars = &n
+	}
+	if n, ok := asInt(m["next_offset"]); ok {
+		p.NextOffset = &n
+	}
+	if b, ok := m["has_more"].(bool); ok {
+		p.HasMore = &b
+	} else if b, ok := m["truncated"].(bool); ok && b {
+		t := true
+		p.HasMore = &t
+	}
+	if s, ok := m["next_oldest_tweet_id"].(string); ok && s != "" {
+		p.NextCursor = s
+		if p.HasMore == nil {
+			t := true
+			p.HasMore = &t
+		}
+	}
+	if b, ok := m["media_tweet"].(bool); ok && b {
+		t := true
+		p.HasMedia = &t
+	} else if hasNonEmptySlice(m["media"]) || hasNonEmptySlice(m["images"]) || hasNonEmptySlice(m["videos"]) {
+		t := true
+		p.HasMedia = &t
+	}
+
+	return p
+}
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func hasNonEmptySlice(v any) bool {
+	s, ok := v.([]any)
+	return ok && len(s) > 0
 }
