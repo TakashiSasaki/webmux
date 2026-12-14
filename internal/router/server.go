@@ -483,7 +483,6 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	}
 	resp["routing"] = meta
 
-	log.Printf("webmux_search scope=%s outcome=%s backends=%v duration=%dms", resolvedScope, outcome, succeeded, meta.DurationMs)
 	return jsonToolResult(resp, isErr)
 }
 
