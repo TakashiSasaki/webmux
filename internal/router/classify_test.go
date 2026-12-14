@@ -15,6 +15,11 @@ func TestExtractLeadExcerptMarkdownLinkAndOrphanHeading(t *testing.T) {
 	if !strings.Contains(got, "本文の最初の段落です。") {
 		t.Fatalf("expected opening paragraph to remain, got: %q", got)
 	}
+	// Also verify pre-truncated chunk (len(runes) <= maxRunes) still trims incomplete trailing link.
+	gotPreTruncated := extractLeadExcerpt(input[:len(input)-10], 500)
+	if strings.Contains(gotPreTruncated, "[アクセスランキング") || strings.Contains(gotPreTruncated, "##") {
+		t.Fatalf("expected pre-truncated chunk to also trim incomplete markdown link, got: %q", gotPreTruncated)
+	}
 }
 
 func TestCompactRealtimePayloadRecursiveAndTrackingParams(t *testing.T) {
@@ -112,7 +117,7 @@ func TestExtractDiscoveredSourcesIgnoresMentionsAndThumbnails(t *testing.T) {
 }
 
 func TestParseErrorValueUnwrapsNestedError(t *testing.T) {
-	raw := `{"error":{"code":"target_not_found","message":"HTTP 404","status_code":404,"retryable":false}}`
+	raw := `{"error":{"code":"target_not_found","message":"HTTP 404","status_code":404,"retryable":false},"operation_id":"op-123"}`
 	got := parseErrorValue(raw)
 	m, ok := got.(map[string]any)
 	if !ok {
@@ -121,7 +126,7 @@ func TestParseErrorValueUnwrapsNestedError(t *testing.T) {
 	if _, nested := m["error"]; nested {
 		t.Fatalf("expected outer error wrapper to be unwrapped, got: %#v", m)
 	}
-	if m["code"] != "target_not_found" {
-		t.Fatalf("expected code=target_not_found, got: %#v", m)
+	if m["code"] != "target_not_found" || m["operation_id"] != "op-123" {
+		t.Fatalf("expected code=target_not_found and operation_id=op-123, got: %#v", m)
 	}
 }

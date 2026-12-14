@@ -543,17 +543,22 @@ func extractLeadExcerpt(data any, maxRunes int) string {
 		return ""
 	}
 	runes := []rune(raw)
-	if len(runes) <= maxRunes {
-		return raw
+	truncated := len(runes) > maxRunes
+	cut := raw
+	if truncated {
+		cut = string(runes[:maxRunes])
 	}
 
-	cut := trimIncompleteMarkdownLink(string(runes[:maxRunes]))
-	cut = trimTrailingOrphanHeading(cut)
-	cut = strings.TrimRight(cut, " \t\r\n")
-	if cut == "" {
+	cleaned := trimIncompleteMarkdownLink(cut)
+	cleaned = trimTrailingOrphanHeading(cleaned)
+	cleaned = strings.TrimRight(cleaned, " \t\r\n")
+	if cleaned == "" {
 		return ""
 	}
-	return cut + "..."
+	if truncated || cleaned != raw {
+		return cleaned + "..."
+	}
+	return cleaned
 }
 
 // trimIncompleteMarkdownLink scans s for Markdown links [text](url) and trims back
@@ -683,11 +688,6 @@ func sanitizeRealtimeValue(v any) any {
 				"display_name_color", "displayNameColor",
 				"user_icon_url", "userIconUrl", "icon_url", "iconUrl":
 				continue
-			case "url", "user_url", "expanded_url", "tweet_url", "link", "mediaUrl":
-				if s, ok := child.(string); ok {
-					out[k] = stripTrackingParams(s)
-					continue
-				}
 			}
 			out[k] = sanitizeRealtimeValue(child)
 		}
@@ -698,6 +698,11 @@ func sanitizeRealtimeValue(v any) any {
 			out = append(out, sanitizeRealtimeValue(item))
 		}
 		return out
+	case string:
+		if (strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://")) && strings.Contains(val, "utm_") {
+			return stripTrackingParams(val)
+		}
+		return val
 	default:
 		return v
 	}
@@ -710,8 +715,13 @@ func parseErrorValue(raw string) any {
 	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 		var parsed any
 		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-			if m, ok := parsed.(map[string]any); ok && len(m) == 1 {
-				if inner, ok := m["error"]; ok {
+			if m, ok := parsed.(map[string]any); ok {
+				if inner, ok := m["error"].(map[string]any); ok && (len(m) == 1 || (len(m) == 2 && m["operation_id"] != nil)) {
+					if opID, hasOp := m["operation_id"]; hasOp {
+						if _, exists := inner["operation_id"]; !exists {
+							inner["operation_id"] = opID
+						}
+					}
 					return inner
 				}
 			}
