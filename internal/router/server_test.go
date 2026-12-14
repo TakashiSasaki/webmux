@@ -423,18 +423,18 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		t.Fatalf("expected partial outcome and failed_targets in batch response: %s", batchTxt)
 	}
 
-	// Case C3b: Plain-web batch (crawl) partial failure populates routing.outcome='partial' and failed_targets.
+	// Case C3b: Plain-web batch returns lightweight Markdown items, routing.outcome='partial', and failed_targets.
 	resCrawlBatch, err := sess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "webmux_read",
-		Arguments: map[string]any{"targets": []string{"https://example.com/ok", "https://example.com/404"}},
+		Arguments: map[string]any{"targets": []string{"https://example.com/ok", "https://example.com/fail"}},
 	})
 	if err != nil || resCrawlBatch.IsError {
-		t.Fatalf("expected allPlainWeb partial batch to return isError=false: err=%v res=%#v", err, resCrawlBatch)
+		t.Fatalf("expected plain-web partial batch to return isError=false: err=%v res=%#v", err, resCrawlBatch)
 	}
 	crawlBatchTxt := resCrawlBatch.Content[0].(*mcp.TextContent).Text
-	for _, want := range []string{`"outcome": "partial"`, `"succeeded_count": 1`, `"failed_count": 1`, `"https://example.com/404": "target_not_found"`} {
+	for _, want := range []string{`"outcome": "partial"`, `"succeeded_count": 1`, `"failed_count": 1`, `"https://example.com/fail":`, `"items"`} {
 		if !strings.Contains(crawlBatchTxt, want) {
-			t.Fatalf("expected %s in allPlainWeb batch response: %s", want, crawlBatchTxt)
+			t.Fatalf("expected %s in plain-web batch response: %s", want, crawlBatchTxt)
 		}
 	}
 

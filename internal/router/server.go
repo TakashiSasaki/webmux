@@ -519,54 +519,14 @@ func (rt *Router) handleRead(ctx context.Context, _ *mcp.CallToolRequest, in Rea
 		return jsonToolResult(item, isErr)
 	}
 
-	// Multi-target batch read: classify all targets first.
-	classified := make([]ClassifiedTarget, len(rawTargets))
-	allPlainWeb := in.Query == "" && in.SectionID == "" && in.Offset == 0 && strings.ToLower(strings.TrimSpace(in.Detail)) != "outline"
-	for i, raw := range rawTargets {
-		ct, err := ClassifyTarget(raw)
-		if err != nil {
+	// Multi-target batch read: validate all targets first, then read concurrently via
+	// readSingleTarget so Web URLs return bounded Markdown instead of bloated raw HTML.
+	for _, raw := range rawTargets {
+		if _, err := ClassifyTarget(raw); err != nil {
 			return toolErrorResult(err.Error(), nil), nil, nil
 		}
-		classified[i] = ct
-		if ct.Kind != TargetWebURL {
-			allPlainWeb = false
-		}
 	}
 
-	// Fast batch path via Crawl4AI crawl when all targets are standard Web URLs without per-page query/section.
-	if allPlainWeb {
-		urls := make([]string, len(classified))
-		for i, ct := range classified {
-			urls[i] = ct.URL
-		}
-		args := map[string]any{
-			"urls": urls,
-		}
-		if mode := effectiveCrawlCacheMode(in.CacheMode, in.ForceRefresh); mode != "" && mode != "bypass" {
-			args["crawler_config"] = map[string]any{"cache_mode": mode}
-		}
-		out, err := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "crawl", args)
-		if err != nil || (out != nil && out.IsError) {
-			msg := errString(err, out)
-			return jsonToolResult(map[string]any{
-				"routing": RoutingMeta{
-					TargetKind:      TargetWebURL,
-					BackendsQueried: []upstream.BackendName{upstream.BackendCrawl4AI},
-					BackendsFailed:  map[string]string{string(upstream.BackendCrawl4AI): msg},
-					Outcome:         "error",
-					DurationMs:      time.Since(start).Milliseconds(),
-				},
-				"error": msg,
-			}, true)
-		}
-		batchMeta := extractCrawlBatchMeta(out.Data, len(urls), time.Since(start).Milliseconds())
-		return jsonToolResult(map[string]any{
-			"routing": batchMeta,
-			"batch":   out.Data,
-		}, batchMeta.Outcome == "error")
-	}
-
-	// Mixed targets (e.g. X post URL + Web article URL): read concurrently with bounded parallelism.
 	items := make([]map[string]any, len(rawTargets))
 	errs := make([]bool, len(rawTargets))
 	g, gctx := errgroup.WithContext(ctx)
