@@ -339,6 +339,9 @@ type responseProvenance struct {
 
 func extractProvenance(data any) responseProvenance {
 	var p responseProvenance
+	if s, ok := data.(string); ok {
+		return extractMarkdownProvenance(s)
+	}
 	m, ok := data.(map[string]any)
 	if !ok || m == nil {
 		return p
@@ -496,4 +499,63 @@ func applyTruncationHint(p *responseProvenance, requestedLimit int) {
 			p.HasMore = &tr
 		}
 	}
+}
+
+var (
+	xFetchedRe     = regexp.MustCompile(`\*Data fetched:\s*([0-9T:\.\-+Z]+)\s*\(([^)]+)\)`)
+	xMoreRepliesRe = regexp.MustCompile(`and (\d+) more replies \(use (?:max_replies|max_items)=(\d+)`)
+	xTopRepliesRe  = regexp.MustCompile(`Top Replies \((\d+)\)`)
+	xReplyHeaderRe = regexp.MustCompile(`(?m)^### Reply #\d+`)
+)
+
+func extractMarkdownProvenance(text string) responseProvenance {
+	var p responseProvenance
+	if m := xFetchedRe.FindStringSubmatch(text); len(m) == 3 {
+		p.RetrievedAt = m[1]
+		if strings.Contains(strings.ToLower(m[2]), "saved") {
+			p.CacheStatus = "HIT"
+		} else {
+			p.CacheStatus = "fetched"
+		}
+	}
+	if m := xMoreRepliesRe.FindStringSubmatch(text); len(m) == 3 {
+		var more, total int
+		_, _ = fmt.Sscanf(m[1], "%d", &more)
+		_, _ = fmt.Sscanf(m[2], "%d", &total)
+		if total > 0 {
+			p.TotalCount = &total
+			ret := total - more
+			if ret >= 0 {
+				p.ReturnedCount = &ret
+			}
+			tr := more > 0
+			p.Truncated = &tr
+			p.HasMore = &tr
+		}
+	} else if m := xTopRepliesRe.FindStringSubmatch(text); len(m) == 2 {
+		var total int
+		_, _ = fmt.Sscanf(m[1], "%d", &total)
+		if total > 0 {
+			p.TotalCount = &total
+		}
+	}
+	if p.ReturnedCount == nil {
+		if replies := xReplyHeaderRe.FindAllString(text, -1); len(replies) > 0 {
+			n := len(replies)
+			p.ReturnedCount = &n
+		}
+	}
+	return p
+}
+
+// normalizeXScraperMarkdown rewrites upstream X-Scraper footer hints to match webmux_read's
+// parameter names (max_items and force_refresh) so clients do not send unsupported arguments.
+func normalizeXScraperMarkdown(data any) any {
+	s, ok := data.(string)
+	if !ok {
+		return data
+	}
+	s = strings.ReplaceAll(s, "use max_replies=", "use max_items=")
+	s = strings.ReplaceAll(s, "use refresh=true", "use force_refresh=true")
+	return s
 }

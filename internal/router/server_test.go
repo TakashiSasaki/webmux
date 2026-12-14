@@ -415,6 +415,52 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		}
 	}
 
+	// Case C6: Markdown X-Scraper response normalizes footer hints and extracts cache/reply provenance.
+	mdXText := "### Reply #1\nhello\n\n*... and 30 more replies (use max_replies=35 to retrieve all).*\n\n*Data fetched: 2026-12-14T12:06:36.166Z (saved response). Saved data has no expiry; use refresh=true to fetch again.*"
+	mdXSrv := buildMockUpstreamServer(t, "mock-md-x", func(s *mcp.Server) {
+		type convIn struct {
+			URL            string `json:"url"`
+			IncludeMedia   bool   `json:"include_media,omitempty"`
+			IncludeReplies bool   `json:"include_replies,omitempty"`
+			MaxReplies     int    `json:"max_replies,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "read_conversation", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, _ convIn) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: mdXText}}}, nil, nil
+		})
+	})
+	defer mdXSrv.Close()
+
+	mdPool := upstream.NewPool(upstream.Config{
+		SearXNGURL:       searxSrv.URL,
+		YahooRealtimeURL: yahooSrv.URL,
+		XScraperURL:      mdXSrv.URL,
+		Crawl4AIURL:      crawlSrv.URL,
+		DefaultTimeout:   5 * time.Second,
+	})
+	defer func() { _ = mdPool.Close() }()
+	mdRt, _ := router.NewRouter(mdPool)
+	mdH, _ := mdRt.NewHTTPHandler()
+	mdMux := httptest.NewServer(mdH)
+	defer mdMux.Close()
+	mdSess, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: mdMux.URL + "/mcp", DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatalf("connect mdMux: %v", err)
+	}
+	defer func() { _ = mdSess.Close() }()
+	resMDConv, err := mdSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": "https://x.com/news_jp/status/1900000000000000123", "detail": "conversation", "max_items": 5},
+	})
+	if err != nil || resMDConv.IsError {
+		t.Fatalf("md conversation failed: err=%v", err)
+	}
+	mdConvTxt := resMDConv.Content[0].(*mcp.TextContent).Text
+	for _, want := range []string{`use max_items=35`, `use force_refresh=true`, `"cache_status": "HIT"`, `"retrieved_at": "2026-12-14T12:06:36.166Z"`, `"returned_count": 5`, `"total_count": 35`, `"truncated": true`} {
+		if !strings.Contains(mdConvTxt, want) {
+			t.Fatalf("expected %s in normalized markdown conversation response: %s", want, mdConvTxt)
+		}
+	}
+
 	// Case D: @handle combines profile + timeline in parallel.
 	resProfile, err := sess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "webmux_read",

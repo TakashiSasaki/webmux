@@ -781,7 +781,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 					Outcome:           "success",
 					DurationMs:        time.Since(start).Milliseconds(),
 				},
-				"x_post": out.Data,
+				"x_post": normalizeXScraperMarkdown(out.Data),
 			}, false
 		}
 
