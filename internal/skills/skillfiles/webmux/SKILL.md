@@ -17,12 +17,13 @@ Read `references/backends.md` when you need backend-specific query syntax, engin
      - English-only queries default to SearXNG (`scope="web"` behavior) to avoid noisy empty social hits; set `scope="both"` or `scope="realtime"` explicitly when needed.
    - Set `scope="x_trends"` (no query required) to inspect current X trending topics.
    - For DuckDuckGo Web in `engines`, pass `"duckduckgo web"` (`webmux` also normalizes `"duckduckgo"` automatically).
+   - When `engines`, `categories`, and `language` are omitted on Japanese queries, SearXNG applies its automatic `japanese_web_profile` (reported in `routing.selection_mode`); pass explicit `engines`, `categories`, or `language` to override it.
 
 2. **Read Full Content, Threads, or Profiles (`webmux_read`)**
    - Pass any URL, `@handle`, numeric tweet ID, or Crawl4AI `document_id` in `target` (or multiple URLs in `targets`):
-     - **X Post URL / Tweet ID**: Automatically unrolls the author's thread (`detail="thread"` default; use `detail="conversation"` to include top replies, or `detail="post"` for a single post). If primary X retrieval fails, `webmux` automatically attempts a fallback lookup via Yahoo! Realtime Search for recent Japanese posts.
+     - **X Post URL / Tweet ID**: Automatically unrolls the author's thread (`detail="thread"` default; use `detail="conversation"` to include top replies, or `detail="post"` for a single post). Check `routing.returned_count`, `routing.total_count`, and `routing.truncated` to see whether `max_items` capped replies/posts. If primary X retrieval fails, `webmux` automatically attempts a fallback lookup via Yahoo! Realtime Search for recent Japanese posts.
      - **X Profile URL / `@handle`**: Fetches user profile metadata and recent timeline posts together in one call.
-     - **Web Article / PDF URL**: Extracts bounded Markdown via Crawl4AI (`detail="outline"` lists headings; `query` focuses on relevant sections).
+     - **Web Article / PDF URL**: Extracts bounded Markdown via Crawl4AI (`detail="outline"` returns headings plus a `lead_excerpt` opening preview; `filter_type="fit"` removes navigation noise; `query` focuses on relevant sections).
      - **Saved `document_id`**: Continues reading or paging (`offset`, `section_id`) a previously fetched long document from local storage without re-fetching over the network.
 
 3. **Visual Capture, Media, OCR & Structured Extraction (`webmux_inspect`)**

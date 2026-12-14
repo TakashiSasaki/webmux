@@ -324,13 +324,17 @@ func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSou
 }
 
 type responseProvenance struct {
-	CacheStatus string
-	RetrievedAt string
-	TotalChars  *int
-	HasMore     *bool
-	NextOffset  *int
-	NextCursor  string
-	HasMedia    *bool
+	CacheStatus   string
+	RetrievedAt   string
+	SelectionMode string
+	TotalChars    *int
+	HasMore       *bool
+	NextOffset    *int
+	NextCursor    string
+	HasMedia      *bool
+	ReturnedCount *int
+	TotalCount    *int
+	Truncated     *bool
 }
 
 func extractProvenance(data any) responseProvenance {
@@ -340,7 +344,7 @@ func extractProvenance(data any) responseProvenance {
 		return p
 	}
 
-	// Check top-level and nested search_info for cache_status / retrieved_at.
+	// Check top-level and nested search_info for cache_status / retrieved_at / selection_mode.
 	searchMaps := []map[string]any{m}
 	if si, ok := m["search_info"].(map[string]any); ok && si != nil {
 		searchMaps = append(searchMaps, si)
@@ -365,6 +369,11 @@ func extractProvenance(data any) responseProvenance {
 				}
 			}
 		}
+		if p.SelectionMode == "" {
+			if s, ok := sm["selection_mode"].(string); ok && s != "" {
+				p.SelectionMode = s
+			}
+		}
 	}
 
 	if n, ok := asInt(m["total_chars"]); ok {
@@ -375,9 +384,13 @@ func extractProvenance(data any) responseProvenance {
 	}
 	if b, ok := m["has_more"].(bool); ok {
 		p.HasMore = &b
-	} else if b, ok := m["truncated"].(bool); ok && b {
-		t := true
-		p.HasMore = &t
+	}
+	if b, ok := m["truncated"].(bool); ok {
+		p.Truncated = &b
+		if b && p.HasMore == nil {
+			t := true
+			p.HasMore = &t
+		}
 	}
 	if s, ok := m["next_oldest_tweet_id"].(string); ok && s != "" {
 		p.NextCursor = s
@@ -394,7 +407,56 @@ func extractProvenance(data any) responseProvenance {
 		p.HasMedia = &t
 	}
 
+	for _, k := range []string{"total_count", "total_replies", "total_tweets", "total_results_available", "total"} {
+		if n, ok := asInt(m[k]); ok {
+			p.TotalCount = &n
+			break
+		}
+	}
+	for _, k := range []string{"returned_count", "total_results_returned"} {
+		if n, ok := asInt(m[k]); ok {
+			p.ReturnedCount = &n
+			break
+		}
+	}
+	if p.ReturnedCount == nil {
+		for _, k := range []string{"replies", "tweets", "posts", "results"} {
+			if s, ok := m[k].([]any); ok {
+				n := len(s)
+				p.ReturnedCount = &n
+				break
+			}
+		}
+	}
+
 	return p
+}
+
+func extractLeadExcerpt(data any, maxRunes int) string {
+	if data == nil || maxRunes <= 0 {
+		return ""
+	}
+	var raw string
+	switch v := data.(type) {
+	case string:
+		raw = v
+	case map[string]any:
+		for _, k := range []string{"content", "markdown", "text"} {
+			if s, ok := v[k].(string); ok && strings.TrimSpace(s) != "" {
+				raw = s
+				break
+			}
+		}
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	runes := []rune(raw)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return raw
 }
 
 func asInt(v any) (int, bool) {
@@ -413,4 +475,25 @@ func asInt(v any) (int, bool) {
 func hasNonEmptySlice(v any) bool {
 	s, ok := v.([]any)
 	return ok && len(s) > 0
+}
+
+func applyTruncationHint(p *responseProvenance, requestedLimit int) {
+	if p == nil || p.Truncated != nil || requestedLimit <= 0 || p.ReturnedCount == nil {
+		return
+	}
+	if p.TotalCount != nil {
+		tr := *p.TotalCount > *p.ReturnedCount
+		p.Truncated = &tr
+		if p.HasMore == nil {
+			p.HasMore = &tr
+		}
+		return
+	}
+	if *p.ReturnedCount >= requestedLimit {
+		tr := true
+		p.Truncated = &tr
+		if p.HasMore == nil {
+			p.HasMore = &tr
+		}
+	}
 }

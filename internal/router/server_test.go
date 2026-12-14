@@ -85,6 +85,10 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 				"results": []map[string]any{
 					{"title": "Result 1", "url": "https://example.com/1"},
 				},
+				"search_info": map[string]any{
+					"selection_mode": "japanese_web_profile",
+					"cache_status":   "MISS",
+				},
 			})
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
 		})
@@ -143,6 +147,22 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "Unrolled thread for " + in.URL}}}, nil, nil
 		})
+		type convIn struct {
+			URL            string `json:"url"`
+			IncludeMedia   bool   `json:"include_media,omitempty"`
+			IncludeReplies bool   `json:"include_replies,omitempty"`
+			MaxReplies     int    `json:"max_replies,omitempty"`
+		}
+		mcp.AddTool(s, &mcp.Tool{Name: "read_conversation", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, _ convIn) (*mcp.CallToolResult, any, error) {
+			b, _ := json.Marshal(map[string]any{
+				"total_replies": 12,
+				"replies": []map[string]any{
+					{"id": "1", "text": "reply 1"},
+					{"id": "2", "text": "reply 2"},
+				},
+			})
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+		})
 		type userIn struct {
 			Handle       string `json:"handle"`
 			Count        int    `json:"count,omitempty"`
@@ -181,15 +201,27 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	crawlSrv := buildMockUpstreamServer(t, "mock-crawl4ai", func(s *mcp.Server) {
 		type mdIn struct {
 			URL        string `json:"url"`
+			Mode       string `json:"mode,omitempty"`
 			Query      string `json:"query,omitempty"`
 			FilterType string `json:"filter_type,omitempty"`
+			ChunkSize  int    `json:"chunk_size,omitempty"`
+			Offset     int    `json:"offset,omitempty"`
+			CacheMode  string `json:"cache_mode,omitempty"`
 		}
 		mcp.AddTool(s, &mcp.Tool{Name: "md", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mdIn) (*mcp.CallToolResult, any, error) {
 			if strings.Contains(in.URL, "fail") {
 				return nil, nil, errors.New("404 not found")
 			}
+			if in.Mode == "outline" {
+				b, _ := json.Marshal(map[string]any{
+					"mode":        "outline",
+					"total_chars": 25000,
+					"headings":    []string{"# Intro", "## Details"},
+				})
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
+			}
 			b, _ := json.Marshal(map[string]any{
-				"markdown":     "# Article Title",
+				"markdown":     "# Article Title\nOpening summary paragraph.",
 				"source_url":   in.URL,
 				"filter_type":  in.FilterType,
 				"total_chars":  25000,
@@ -285,8 +317,9 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	if !strings.Contains(txtJP, "https://example.jp/breaking") ||
 		!strings.Contains(txtJP, "duckduckgo web") ||
 		!strings.Contains(txtJP, `"discovered_sources"`) ||
+		!strings.Contains(txtJP, `"selection_mode": "japanese_web_profile"`) ||
 		!strings.Contains(txtJP, `"domain": "example.jp"`) {
-		t.Fatalf("expected extracted URL, discovered_sources, and normalized duckduckgo web in response: %s", txtJP)
+		t.Fatalf("expected extracted URL, discovered_sources, selection_mode, and normalized duckduckgo web in response: %s", txtJP)
 	}
 
 	// Case A2: Yahoo operator with scope='web' emits syntax warning.
@@ -352,6 +385,34 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	batchTxt := resBatch.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(batchTxt, `"outcome": "partial"`) || !strings.Contains(batchTxt, `"failed_targets"`) {
 		t.Fatalf("expected partial outcome and failed_targets in batch response: %s", batchTxt)
+	}
+
+	// Case C4: detail='outline' returns both headings and lead_excerpt.
+	resOutline, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": "https://example.com/long", "detail": "outline"},
+	})
+	if err != nil || resOutline.IsError {
+		t.Fatalf("webmux_read outline failed: err=%v", err)
+	}
+	outlineTxt := resOutline.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(outlineTxt, `"lead_excerpt"`) || !strings.Contains(outlineTxt, "Opening summary paragraph.") {
+		t.Fatalf("expected lead_excerpt in outline response: %s", outlineTxt)
+	}
+
+	// Case C5: detail='conversation' surfaces returned_count, total_count, truncated.
+	resConv, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "webmux_read",
+		Arguments: map[string]any{"target": "https://x.com/news_jp/status/1900000000000000123", "detail": "conversation", "max_items": 2},
+	})
+	if err != nil || resConv.IsError {
+		t.Fatalf("webmux_read conversation failed: err=%v res=%#v", err, resConv)
+	}
+	convTxt := resConv.Content[0].(*mcp.TextContent).Text
+	for _, want := range []string{`"returned_count": 2`, `"total_count": 12`, `"truncated": true`} {
+		if !strings.Contains(convTxt, want) {
+			t.Fatalf("expected %s in conversation response: %s", want, convTxt)
+		}
 	}
 
 	// Case D: @handle combines profile + timeline in parallel.
