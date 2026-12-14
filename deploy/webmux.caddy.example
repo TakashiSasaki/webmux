@@ -1,0 +1,70 @@
+<your-domain> {
+    log {
+        output file /path/to/caddy/logs/webmux-access.log {
+            roll_size 10MiB
+            roll_keep 5
+            roll_keep_for 720h
+        }
+        format json
+    }
+
+    handle /.well-known/oauth-protected-resource* {
+        respond "Not Found" 404
+    }
+
+    @public_icons {
+        path /favicon.ico /favicon.svg /icons/* /server-icons.json
+        method GET HEAD
+    }
+    handle @public_icons {
+        reverse_proxy 127.0.0.1:8793 {
+            header_up Host {upstream_hostport}
+            header_down -Server
+        }
+    }
+
+    @mcp_head {
+        path /mcp*
+        method HEAD
+    }
+    handle @mcp_head {
+        header Content-Type "application/json"
+        respond 200
+    }
+
+    @google_mcp {
+        path /mcp* /healthz*
+        header User-Agent Google*
+        client_ip 66.249.64.0/19 66.102.0.0/20 64.233.160.0/19 72.14.192.0/18 209.85.128.0/17 108.177.0.0/17 172.217.0.0/16 142.250.0.0/15 192.178.0.0/15 74.125.0.0/16 173.194.0.0/16 216.239.32.0/19 216.58.192.0/19
+    }
+    handle @google_mcp {
+        reverse_proxy 127.0.0.1:8793 {
+            flush_interval -1
+            header_up Host {upstream_hostport}
+            header_down -Server
+        }
+    }
+
+    @trusted_mcp {
+        path /mcp* /healthz*
+        client_ip 127.0.0.1 ::1 <trusted-ip-or-cidr>
+    }
+    handle @trusted_mcp {
+        reverse_proxy 127.0.0.1:8793 {
+            flush_interval -1
+            header_up Host {upstream_hostport}
+            header_down -Server
+        }
+    }
+
+    handle /mcp* {
+        abort
+    }
+    handle /healthz* {
+        abort
+    }
+
+    handle {
+        respond "Not Found" 404
+    }
+}

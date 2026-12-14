@@ -448,7 +448,7 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	}
 	resp["routing"] = meta
 
-	log.Printf("tool=webmux_search scope=%s outcome=%s backends=%v duration=%dms", resolvedScope, outcome, succeeded, meta.DurationMs)
+	log.Printf("webmux_search scope=%s outcome=%s backends=%v duration=%dms", resolvedScope, outcome, succeeded, meta.DurationMs)
 	return jsonToolResult(resp, isErr)
 }
 
@@ -1082,14 +1082,14 @@ func (rt *Router) NewHTTPHandler() (http.Handler, error) {
 		Stateless: true,
 	})
 
-	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mcpHandler := wrapMCPLogging(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		streamable.ServeHTTP(w, r)
-	})
+	}))
 
 	mux := http.NewServeMux()
 	web.RegisterStaticRoutes(mux, rt.publicBaseURL)

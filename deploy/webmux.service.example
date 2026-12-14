@@ -1,0 +1,16 @@
+[Unit]
+Description=Webmux Complementary Web & Social MCP Router (Streamable HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/empty
+Environment=MCP_LOG_QUIET=1
+Environment=WEBMUX_PUBLIC_URL=https://<your-domain>
+ExecStart=%h/.local/bin/webmux -http 127.0.0.1:8793
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
