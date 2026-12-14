@@ -52,6 +52,12 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+// ImageBlock carries an inline multimodal image returned by an upstream MCP tool.
+type ImageBlock struct {
+	Data     []byte `json:"-"`
+	MIMEType string `json:"mime_type"`
+}
+
 // CallOutput represents a normalized upstream MCP tool response.
 type CallOutput struct {
 	Backend           BackendName    `json:"backend"`
@@ -59,6 +65,7 @@ type CallOutput struct {
 	IsError           bool           `json:"is_error,omitempty"`
 	Data              any            `json:"data,omitempty"`
 	StructuredContent any            `json:"structured_content,omitempty"`
+	Images            []ImageBlock   `json:"images,omitempty"`
 	Meta              map[string]any `json:"meta,omitempty"`
 	DurationMs        int64          `json:"duration_ms"`
 }
@@ -256,11 +263,9 @@ func NormalizeCallToolResult(backend BackendName, tool string, res *mcp.CallTool
 		case *mcp.TextContent:
 			texts = append(texts, v.Text)
 		case *mcp.ImageContent:
-			extraBlocks = append(extraBlocks, map[string]any{
-				"type":      "image",
-				"mime_type": v.MIMEType,
-				"bytes_len": len(v.Data),
-				"data_b64":  v.Data,
+			out.Images = append(out.Images, ImageBlock{
+				Data:     v.Data,
+				MIMEType: v.MIMEType,
 			})
 		default:
 			raw, err := json.Marshal(c)

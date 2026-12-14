@@ -130,3 +130,15 @@ func TestParseErrorValueUnwrapsNestedError(t *testing.T) {
 		t.Fatalf("expected code=target_not_found and operation_id=op-123, got: %#v", m)
 	}
 }
+
+func TestDirectURLWarningAndDiscoveryFromQuery(t *testing.T) {
+	q := "https://x.com/YahooNewsTopics/status/2132319920574939587"
+	warnings := DetectSearchSyntaxWarnings(q, "both")
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "webmux_read") {
+		t.Fatalf("expected webmux_read guidance warning for direct X URL in query, got: %v", warnings)
+	}
+	sources := ExtractDirectQuerySources(q)
+	if len(sources) != 1 || sources[0].Kind != TargetXStatus || sources[0].SourceBackend != "query" {
+		t.Fatalf("expected direct x_status source from query, got: %#v", sources)
+	}
+}

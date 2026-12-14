@@ -214,18 +214,55 @@ type DiscoveredSource struct {
 // DetectSearchSyntaxWarnings warns when Yahoo! Realtime-specific query operators are used
 // with scope='web' (SearXNG only), where those operators are not evaluated natively.
 func DetectSearchSyntaxWarnings(query string, resolvedScope string) []string {
-	if resolvedScope != "web" {
-		return nil
-	}
+	var warnings []string
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil
 	}
-	lower := strings.ToLower(q)
-	if strings.Contains(lower, "id:") || strings.Contains(lower, "url:") {
-		return []string{"query contains Yahoo! Realtime operators (ID:/URL:) while scope='web' is active; use scope='realtime' or 'both' to evaluate them"}
+	if direct := ExtractDirectQuerySources(q); len(direct) > 0 {
+		warnings = append(warnings, fmt.Sprintf("query contains a direct URL (%s); call webmux_read(target=%q) to read its full content directly", direct[0].URL, direct[0].URL))
 	}
-	return nil
+	if resolvedScope == "web" {
+		lower := strings.ToLower(q)
+		if strings.Contains(lower, "id:") || strings.Contains(lower, "url:") {
+			warnings = append(warnings, "query contains Yahoo! Realtime operators (ID:/URL:) while scope='web' is active; use scope='realtime' or 'both' to evaluate them")
+		}
+	}
+	return warnings
+}
+
+// ExtractDirectQuerySources detects HTTP(S) URLs embedded in a search query so callers
+// receive them immediately in discovered_sources for follow-up webmux_read calls.
+func ExtractDirectQuerySources(query string) []DiscoveredSource {
+	matches := urlInTextRe.FindAllString(query, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []DiscoveredSource
+	for _, raw := range matches {
+		u := strings.TrimRight(strings.TrimSpace(raw), ".,;!?)]}＞」』】")
+		ct, err := ClassifyTarget(u)
+		if err != nil {
+			continue
+		}
+		if seen[ct.URL] {
+			continue
+		}
+		seen[ct.URL] = true
+		parsed, _ := url.Parse(ct.URL)
+		domain := ""
+		if parsed != nil {
+			domain = strings.ToLower(parsed.Hostname())
+		}
+		out = append(out, DiscoveredSource{
+			URL:           ct.URL,
+			Domain:        domain,
+			Kind:          ct.Kind,
+			SourceBackend: "query",
+		})
+	}
+	return out
 }
 
 // ExtractDiscoveredURLs scans a decoded Yahoo! Realtime response payload and extracts
