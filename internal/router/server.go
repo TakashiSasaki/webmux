@@ -465,8 +465,7 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 		}
 	}
 
-	if urls, sources := ExtractDiscoveredSourcesFromResults(webDataForDiscovery, rtDataForDiscovery, 25); len(urls) > 0 {
-		resp["discovered_urls"] = urls
+	if _, sources := ExtractDiscoveredSourcesFromResults(webDataForDiscovery, rtDataForDiscovery, 25); len(sources) > 0 {
 		resp["discovered_sources"] = sources
 	}
 

@@ -20,7 +20,7 @@ MCP Client (Claude / ChatGPT Tunnel / Gemini / Antigravity / Codex / Hermes)
 ## Unified Tool Surface (3 Tools)
 
 1. **`webmux_search`** — Multi-source discovery:
-   - `scope="auto"` (default) automatically fans out **in parallel** to SearXNG and Yahoo! Realtime Search when a query contains Japanese text, `#hashtags`, or `@handles` (returning organic web results, real-time social posts, and deduplicated `discovered_urls` in one turn), while defaulting to SearXNG for English-only queries.
+   - `scope="auto"` (default) automatically fans out **in parallel** to SearXNG and Yahoo! Realtime Search when a query contains Japanese text, `#hashtags`, or `@handles` (returning organic web results, real-time social posts, and deduplicated `discovered_sources` in one turn), while defaulting to SearXNG for English-only queries.
    - Also supports `scope="web"`, `"realtime"`, `"both"`, and `"x_trends"`.
    - Normalizes bare `"duckduckgo"` engine names to `"duckduckgo web"`.
 

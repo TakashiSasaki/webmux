@@ -13,7 +13,7 @@ Read `references/backends.md` when you need backend-specific query syntax, engin
 
 1. **Discover & Cross-Check (`webmux_search`)**
    - Pass `query` with default `scope="auto"`:
-     - Queries containing Japanese text, `#hashtag`, or `@handle` automatically fan out **in parallel** to SearXNG (meta-web search) and Yahoo! Realtime Search (recent Japanese X posts), returning both organic web sources and real-time social posts plus `discovered_urls` in a single turn.
+     - Queries containing Japanese text, `#hashtag`, or `@handle` automatically fan out **in parallel** to SearXNG (meta-web search) and Yahoo! Realtime Search (recent Japanese X posts), returning both organic web sources and real-time social posts plus `discovered_sources` in a single turn.
      - English-only queries default to SearXNG (`scope="web"` behavior) to avoid noisy empty social hits; set `scope="both"` or `scope="realtime"` explicitly when needed.
    - Set `scope="x_trends"` (no query required) to inspect current X trending topics.
    - Note for `realtime`: Yahoo! Realtime Search works best with concise 1–2 keyword queries or operators (`OR`, `#tag`, `@user`); long multi-word queries or date strings often return 0 hits.

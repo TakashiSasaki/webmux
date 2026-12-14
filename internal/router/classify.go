@@ -250,26 +250,44 @@ func ExtractDiscoveredSourcesFromResults(webData any, rtData any, maxCount int) 
 		if u == "" || len(urls) >= maxCount {
 			return
 		}
+		u = stripTrackingParams(u)
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			return
 		}
 		h := strings.ToLower(parsed.Hostname())
-		if strings.HasSuffix(h, "yimg.jp") || h == "t.co" || h == "pbs.twimg.com" || h == "abs.twimg.com" || h == "video.twimg.com" {
+		if strings.HasSuffix(h, "yimg.jp") || h == "t.co" || h == "pbs.twimg.com" || h == "abs.twimg.com" || h == "video.twimg.com" ||
+			h == "img.youtube.com" || h == "i.ytimg.com" {
 			return
 		}
+		if backend == "realtime" {
+			lp := strings.ToLower(parsed.Path)
+			for _, ext := range []string{".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"} {
+				if strings.HasSuffix(lp, ext) {
+					return
+				}
+			}
+		}
 		kind := TargetWebURL
+		var tweetID string
 		if isXHost(h) {
 			m := xStatusPathRe.FindStringSubmatch(parsed.Path)
 			if len(m) != 3 {
 				return
 			}
 			kind = TargetXStatus
+			tweetID = m[2]
 			if m[1] != "" {
 				u = fmt.Sprintf("https://x.com/%s/status/%s", m[1], m[2])
 			} else {
 				u = fmt.Sprintf("https://x.com/i/status/%s", m[2])
 			}
+		}
+		if tweetID != "" {
+			if seen["tweet:"+tweetID] {
+				return
+			}
+			seen["tweet:"+tweetID] = true
 		}
 		if seen[u] {
 			return
@@ -298,45 +316,74 @@ func ExtractDiscoveredSourcesFromResults(webData any, rtData any, maxCount int) 
 		}
 	}
 
-	var walkRT func(v any)
-	walkRT = func(v any) {
-		if len(urls) >= maxCount {
+	var extractPost func(pm map[string]any)
+	extractPost = func(pm map[string]any) {
+		if pm == nil || len(urls) >= maxCount {
 			return
 		}
-		switch val := v.(type) {
-		case map[string]any:
-			idStr, _ := val["id"].(string)
-			screenName, _ := val["user_screen_name"].(string)
-			if screenName == "" {
-				screenName, _ = val["screen_name"].(string)
-			}
-			if tweetIDOnlyRe.MatchString(idStr) {
-				if screenName != "" {
-					add(fmt.Sprintf("https://x.com/%s/status/%s", screenName, idStr), "realtime")
-				} else {
-					add(fmt.Sprintf("https://x.com/i/status/%s", idStr), "realtime")
-				}
-			}
-			for _, k := range []string{"url", "expanded_url", "tweet_url", "link"} {
-				if s, ok := val[k].(string); ok {
-					add(s, "realtime")
-				}
-			}
-			for _, child := range val {
-				walkRT(child)
-			}
-		case []any:
-			for _, item := range val {
-				walkRT(item)
-			}
-		case string:
-			for _, match := range urlInTextRe.FindAllString(val, -1) {
-				add(match, "realtime")
+		// Prefer explicit tweet URL (which usually includes the author handle) or build from post id + handle.
+		if u, ok := pm["url"].(string); ok && u != "" {
+			add(u, "realtime")
+		}
+		idStr, _ := pm["id"].(string)
+		screenName, _ := pm["user_screen_name"].(string)
+		if screenName == "" {
+			screenName, _ = pm["screen_name"].(string)
+		}
+		if tweetIDOnlyRe.MatchString(idStr) {
+			if screenName != "" {
+				add(fmt.Sprintf("https://x.com/%s/status/%s", screenName, idStr), "realtime")
+			} else {
+				add(fmt.Sprintf("https://x.com/i/status/%s", idStr), "realtime")
 			}
 		}
+		for _, k := range []string{"expanded_url", "tweet_url", "link"} {
+			if s, ok := pm[k].(string); ok {
+				add(s, "realtime")
+			}
+		}
+		if rawURLs, ok := pm["urls"].([]any); ok {
+			for _, uItem := range rawURLs {
+				switch uv := uItem.(type) {
+				case string:
+					add(uv, "realtime")
+				case map[string]any:
+					for _, uk := range []string{"expanded_url", "url", "link"} {
+						if s, ok := uv[uk].(string); ok {
+							add(s, "realtime")
+						}
+					}
+				}
+			}
+		}
+		for _, tk := range []string{"text", "body"} {
+			if txt, ok := pm[tk].(string); ok && txt != "" {
+				for _, match := range urlInTextRe.FindAllString(txt, -1) {
+					add(match, "realtime")
+				}
+			}
+		}
+		if qt, ok := pm["quoted_tweet"].(map[string]any); ok {
+			extractPost(qt)
+		}
 	}
-	if rtData != nil {
-		walkRT(rtData)
+
+	if rtm, ok := rtData.(map[string]any); ok && rtm != nil {
+		if posts, ok := rtm["posts"].([]any); ok {
+			for _, item := range posts {
+				if pm, ok := item.(map[string]any); ok {
+					extractPost(pm)
+				}
+			}
+		} else {
+			extractPost(rtm)
+		}
+	} else if rta, ok := rtData.([]any); ok {
+		for _, item := range rta {
+			if pm, ok := item.(map[string]any); ok {
+				extractPost(pm)
+			}
+		}
 	}
 	return urls, sources
 }
@@ -500,30 +547,104 @@ func extractLeadExcerpt(data any, maxRunes int) string {
 		return raw
 	}
 
-	cut := string(runes[:maxRunes])
-	// Protect against cutting inside a Markdown link [label](url) or mid-line:
-	// walk back to the last complete line if the trailing line has an unclosed '[' or ']('.
-	if lastNL := strings.LastIndexByte(cut, '\n'); lastNL > len(cut)/2 {
-		tail := cut[lastNL+1:]
-		if strings.Count(tail, "[") > strings.Count(tail, "]") ||
-			strings.Count(tail, "(") > strings.Count(tail, ")") ||
-			strings.Contains(tail, "](") {
-			cut = strings.TrimRight(cut[:lastNL], " \t\r\n")
-		}
-	}
-	// If still ending inside an unclosed '[' or '](' on a single-line excerpt, trim before '['.
-	if openIdx := strings.LastIndexByte(cut, '['); openIdx > len(cut)/2 {
-		after := cut[openIdx:]
-		if strings.Count(after, "[") > strings.Count(after, "]") ||
-			strings.Count(after, "(") > strings.Count(after, ")") {
-			cut = strings.TrimRight(cut[:openIdx], " \t\r\n")
-		}
+	cut := trimIncompleteMarkdownLink(string(runes[:maxRunes]))
+	cut = trimTrailingOrphanHeading(cut)
+	cut = strings.TrimRight(cut, " \t\r\n")
+	if cut == "" {
+		return ""
 	}
 	return cut + "..."
 }
 
-// compactRealtimePayload strips verbose Yahoo! internal UI/avatar fields from realtime.posts
-// to reduce token overhead while keeping post IDs, text, timestamps, author handles, and URLs.
+// trimIncompleteMarkdownLink scans s for Markdown links [text](url) and trims back
+// to the opening '[' if s ends inside an unclosed '[' or ']('.
+func trimIncompleteMarkdownLink(s string) string {
+	openBracket := -1
+	inParen := false
+	parenDepth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if inParen {
+			switch s[i] {
+			case '(':
+				parenDepth++
+			case ')':
+				parenDepth--
+				if parenDepth == 0 {
+					inParen = false
+					openBracket = -1
+				}
+			}
+			continue
+		}
+		if openBracket >= 0 {
+			if s[i] == ']' {
+				if i+1 < len(s) && s[i+1] == '(' {
+					inParen = true
+					parenDepth = 1
+					i++
+				} else {
+					openBracket = -1
+				}
+			}
+			continue
+		}
+		if s[i] == '[' {
+			openBracket = i
+		}
+	}
+	if openBracket >= 0 {
+		return strings.TrimRight(s[:openBracket], " \t\r\n")
+	}
+	return s
+}
+
+var orphanHeadingLineRe = regexp.MustCompile(`^\s*#{1,6}(\s+.*|\s*)$`)
+
+// trimTrailingOrphanHeading removes a trailing Markdown heading line that has no body
+// text following it (provided there is preceding content).
+func trimTrailingOrphanHeading(s string) string {
+	for {
+		trimmed := strings.TrimRight(s, " \t\r\n")
+		nl := strings.LastIndexByte(trimmed, '\n')
+		if nl <= 0 {
+			return trimmed
+		}
+		lastLine := trimmed[nl+1:]
+		if orphanHeadingLineRe.MatchString(lastLine) {
+			s = trimmed[:nl]
+			continue
+		}
+		return trimmed
+	}
+}
+
+// stripTrackingParams removes utm_* query parameters from HTTP(S) URLs.
+func stripTrackingParams(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.RawQuery == "" {
+		return raw
+	}
+	q := parsed.Query()
+	changed := false
+	for k := range q {
+		if strings.HasPrefix(strings.ToLower(k), "utm_") {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
+}
+
+// compactRealtimePayload recursively strips verbose Yahoo! internal UI/avatar fields and
+// utm_* tracking parameters from realtime.posts (including quoted_tweet and media[].item).
 func compactRealtimePayload(data any) any {
 	m, ok := data.(map[string]any)
 	if !ok || m == nil {
@@ -539,35 +660,61 @@ func compactRealtimePayload(data any) any {
 	}
 	trimmedPosts := make([]any, 0, len(posts))
 	for _, item := range posts {
-		pm, ok := item.(map[string]any)
-		if !ok || pm == nil {
-			trimmedPosts = append(trimmedPosts, item)
-			continue
-		}
-		np := make(map[string]any, len(pm))
-		for k, v := range pm {
-			switch k {
-			case "detail_url", "detail_quote_url", "hashtag_urls", "badge",
-				"profile_image", "thumbnailImageUrl", "display_name_color",
-				"user_icon_url", "icon_url":
-				continue
-			default:
-				np[k] = v
-			}
-		}
-		trimmedPosts = append(trimmedPosts, np)
+		trimmedPosts = append(trimmedPosts, sanitizeRealtimeValue(item))
 	}
 	out["posts"] = trimmedPosts
 	return out
 }
 
+func sanitizeRealtimeValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		if val == nil {
+			return nil
+		}
+		out := make(map[string]any, len(val))
+		for k, child := range val {
+			switch k {
+			case "detail_url", "detailUrl", "detail_quote_url", "detailQuoteUrl",
+				"hashtag_urls", "hashtagUrls", "badge",
+				"profile_image", "profileImage",
+				"thumbnailImageUrl", "thumbnail_image_url",
+				"metaImageUrl", "meta_image_url",
+				"display_name_color", "displayNameColor",
+				"user_icon_url", "userIconUrl", "icon_url", "iconUrl":
+				continue
+			case "url", "user_url", "expanded_url", "tweet_url", "link", "mediaUrl":
+				if s, ok := child.(string); ok {
+					out[k] = stripTrackingParams(s)
+					continue
+				}
+			}
+			out[k] = sanitizeRealtimeValue(child)
+		}
+		return out
+	case []any:
+		out := make([]any, 0, len(val))
+		for _, item := range val {
+			out = append(out, sanitizeRealtimeValue(item))
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 // parseErrorValue decodes a JSON error string into a structured object when valid,
-// preventing double-escaped JSON strings in failed_targets and backends_failed.
+// preventing double-escaped JSON strings and redundant {"error": {...}} nesting.
 func parseErrorValue(raw string) any {
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 		var parsed any
 		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			if m, ok := parsed.(map[string]any); ok && len(m) == 1 {
+				if inner, ok := m["error"]; ok {
+					return inner
+				}
+			}
 			return parsed
 		}
 	}
