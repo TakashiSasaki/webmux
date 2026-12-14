@@ -41,11 +41,21 @@ MCP Client (Claude / ChatGPT Tunnel / Gemini / Antigravity / Codex / Hermes)
 - `resources/read` (`skill://webmux/SKILL.md`, `skill://webmux/references/backends.md`, plus `webmux://backends` and `webmux://engines`)
 - `resources/directory/read` (`skill://webmux`, `skill://webmux/references`)
 
+## MCP Server Icons
+
+`webmux` implements the MCP `Implementation.Icons` (`serverInfo.icons`) specification across both `initialize` and `server/discover`:
+
+- **Zero-config default (STDIO & localhost HTTP)**: Advertises embedded RFC 2397 `data:` URIs (`48x48` PNG first, scalable `favicon.svg` second) so any MCP client renders the `webmux` icon immediately without requiring an external web server.
+- **Public HTTPS deployment (`-public-url` / `WEBMUX_PUBLIC_URL`)**: Sets `serverInfo.websiteUrl` and advertises cache-busted HTTPS icon URLs (`<public-url>/icons/icon-512.png?v=<hash>` and `<public-url>/favicon.svg?v=<hash>`), while also serving `/favicon.svg`, `/favicon.ico`, `/icons/*`, and `/server-icons.json` directly on its HTTP listener.
+- **Custom override (`-server-icons-file` / `WEBMUX_SERVER_ICONS_FILE`)**: Loads an explicit `[]mcp.Icon` JSON array from disk.
+
 ## Configuration
 
 | Flag | Environment Variable | Default |
 | --- | --- | --- |
 | `-http` | `WEBMUX_HTTP` | *(empty = STDIO transport)* |
+| `-public-url` | `WEBMUX_PUBLIC_URL` | *(empty = embedded `data:` URI icons)* |
+| `-server-icons-file` | `WEBMUX_SERVER_ICONS_FILE` | *(empty)* |
 | `-searxng-url` | `WEBMUX_SEARXNG_URL` | `http://127.0.0.1:8781/mcp` |
 | `-yahoo-realtime-url` | `WEBMUX_YAHOO_REALTIME_URL` | `http://127.0.0.1:8799/mcp` |
 | `-x-scraper-url` | `WEBMUX_X_SCRAPER_URL` | `http://127.0.0.1:8782/mcp` |

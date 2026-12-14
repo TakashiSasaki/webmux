@@ -325,4 +325,59 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	if err != nil || resInspect.IsError || !strings.Contains(resInspect.Content[0].(*mcp.TextContent).Text, "extracted text") {
 		t.Fatalf("webmux_inspect ocr failed: err=%v res=%#v", err, resInspect)
 	}
+
+	// Case G: Default serverInfo.icons advertises embedded data: PNG + SVG icons,
+	// and static icon endpoints (/favicon.svg, /icons/icon-512.png, /server-icons.json) respond with ETag.
+	initRes := sess.InitializeResult()
+	if initRes == nil || initRes.ServerInfo == nil || len(initRes.ServerInfo.Icons) != 2 {
+		t.Fatalf("expected 2 default serverInfo.icons, got: %#v", initRes)
+	}
+	if !strings.HasPrefix(initRes.ServerInfo.Icons[0].Source, "data:image/png;base64,") ||
+		!strings.HasPrefix(initRes.ServerInfo.Icons[1].Source, "data:image/svg+xml;base64,") {
+		t.Fatalf("expected embedded data: PNG and SVG icons, got: %#v", initRes.ServerInfo.Icons)
+	}
+
+	svgResp, err := http.Get(muxSrv.URL + "/favicon.svg")
+	if err != nil || svgResp.StatusCode != http.StatusOK || svgResp.Header.Get("ETag") == "" {
+		t.Fatalf("GET /favicon.svg failed: status=%v err=%v", svgResp, err)
+	}
+	etag := svgResp.Header.Get("ETag")
+	_ = svgResp.Body.Close()
+
+	condReq, _ := http.NewRequest(http.MethodGet, muxSrv.URL+"/favicon.svg", nil)
+	condReq.Header.Set("If-None-Match", etag)
+	condResp, err := http.DefaultClient.Do(condReq)
+	if err != nil || condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified with ETag, got status=%v err=%v", condResp, err)
+	}
+	_ = condResp.Body.Close()
+
+	// Verify PublicBaseURL mode advertises HTTPS PNG (512x512) + SVG URLs and WebsiteURL.
+	pubRt, err := router.NewRouterWithOptions(pool, router.Options{
+		PublicBaseURL: "https://webmux.example.test",
+	})
+	if err != nil {
+		t.Fatalf("NewRouterWithOptions: %v", err)
+	}
+	pubHandler, err := pubRt.NewHTTPHandler()
+	if err != nil {
+		t.Fatalf("pubRt.NewHTTPHandler: %v", err)
+	}
+	pubSrv := httptest.NewServer(pubHandler)
+	defer pubSrv.Close()
+
+	pubSess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             pubSrv.URL + "/mcp",
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect pubSrv: %v", err)
+	}
+	defer func() { _ = pubSess.Close() }()
+
+	pubInfo := pubSess.InitializeResult().ServerInfo
+	if pubInfo.WebsiteURL != "https://webmux.example.test/" || len(pubInfo.Icons) != 2 ||
+		!strings.HasPrefix(pubInfo.Icons[0].Source, "https://webmux.example.test/icons/icon-512.png?v=") {
+		t.Fatalf("unexpected public serverInfo: %#v", pubInfo)
+	}
 }

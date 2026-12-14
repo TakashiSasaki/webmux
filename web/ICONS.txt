@@ -1,0 +1,11 @@
+Webmux MCP icon assets
+
+The editable original is favicon.svg; raster exports use the same artwork.
+The square full-background maskable original is icons/maskable.svg.
+server-icons.json is a template MCP Implementation icons array (PNG first, then SVG);
+at runtime webmux serves embedded data: URIs by default, or HTTPS URLs under
+-public-url / WEBMUX_PUBLIC_URL (or custom JSON via -server-icons-file).
+Update the version query in server-icons.json when changing artwork.
+Serve favicon.svg, favicon.ico, icons/* and server-icons.json as public static assets.
+
+Copyright (c) 2026 佐々木隆志 (Takashi Sasaki) <takashi316@gmail.com> (https://x.com/TakashiSasaki)

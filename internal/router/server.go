@@ -13,6 +13,7 @@ import (
 	"github.com/TakashiSasaki/webmux/internal/skills"
 	"github.com/TakashiSasaki/webmux/internal/upstream"
 	"github.com/TakashiSasaki/webmux/internal/version"
+	"github.com/TakashiSasaki/webmux/web"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sync/errgroup"
 )
@@ -85,26 +86,47 @@ type RoutingMeta struct {
 	DurationMs        int64                  `json:"duration_ms"`
 }
 
-// Router binds an upstream Caller and embedded Skills registry into an MCP server.
-type Router struct {
-	caller upstream.Caller
-	skills *skills.Registry
+// Options configures optional presentation and icon metadata for Router.
+type Options struct {
+	PublicBaseURL   string
+	ServerIconsFile string
 }
 
-// NewRouter constructs a Router with embedded skills loaded.
+// Router binds an upstream Caller, embedded Skills registry, and server icon metadata into an MCP server.
+type Router struct {
+	caller        upstream.Caller
+	skills        *skills.Registry
+	publicBaseURL string
+	websiteURL    string
+	serverIcons   []mcp.Icon
+}
+
+// NewRouter constructs a Router with embedded skills and default embedded data: URI server icons.
 func NewRouter(caller upstream.Caller) (*Router, error) {
+	return NewRouterWithOptions(caller, Options{})
+}
+
+// NewRouterWithOptions constructs a Router with custom public URL or server icons file settings.
+func NewRouterWithOptions(caller upstream.Caller, opts Options) (*Router, error) {
 	reg, err := skills.LoadEmbedded()
 	if err != nil {
 		return nil, fmt.Errorf("load embedded skills: %w", err)
 	}
+	icons, websiteURL, err := web.ResolveServerIcons(opts.PublicBaseURL, opts.ServerIconsFile)
+	if err != nil {
+		return nil, err
+	}
 	return &Router{
-		caller: caller,
-		skills: reg,
+		caller:        caller,
+		skills:        reg,
+		publicBaseURL: opts.PublicBaseURL,
+		websiteURL:    websiteURL,
+		serverIcons:   icons,
 	}, nil
 }
 
 // NewMCPServer builds a configured *mcp.Server with 3 unified tools, metadata resources,
-// and the Skills over MCP (SEP-2640) extension.
+// server icons, and the Skills over MCP (SEP-2640) extension.
 func (rt *Router) NewMCPServer() (*mcp.Server, error) {
 	caps := &mcp.ServerCapabilities{
 		Tools:     &mcp.ToolCapabilities{},
@@ -113,9 +135,11 @@ func (rt *Router) NewMCPServer() (*mcp.Server, error) {
 	skills.ConfigureCapabilities(caps)
 
 	s := mcp.NewServer(&mcp.Implementation{
-		Name:    "webmux",
-		Title:   "Webmux Complementary Web & Social Router",
-		Version: version.String(),
+		Name:       "webmux",
+		Title:      "Webmux Complementary Web & Social Router",
+		Version:    version.String(),
+		WebsiteURL: rt.websiteURL,
+		Icons:      rt.serverIcons,
 	}, &mcp.ServerOptions{
 		Instructions: serverInstructions,
 		Capabilities: caps,
@@ -1068,15 +1092,17 @@ func (rt *Router) NewHTTPHandler() (http.Handler, error) {
 	})
 
 	mux := http.NewServeMux()
+	web.RegisterStaticRoutes(mux, rt.publicBaseURL)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":     "ok",
-			"name":       "webmux",
-			"version":    version.String(),
-			"extensions": []string{skills.ExtensionID},
-			"backends":   rt.caller.Endpoints(),
+			"status":       "ok",
+			"name":         "webmux",
+			"version":      version.String(),
+			"icon_version": web.AssetVersion(),
+			"extensions":   []string{skills.ExtensionID},
+			"backends":     rt.caller.Endpoints(),
 		})
 	})
 	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {

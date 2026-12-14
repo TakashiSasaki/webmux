@@ -1,0 +1,16 @@
+[
+  {
+    "src": "/icons/icon-512.png?v=382dd1574f31",
+    "mimeType": "image/png",
+    "sizes": [
+      "512x512"
+    ]
+  },
+  {
+    "src": "/favicon.svg?v=382dd1574f31",
+    "mimeType": "image/svg+xml",
+    "sizes": [
+      "any"
+    ]
+  }
+]

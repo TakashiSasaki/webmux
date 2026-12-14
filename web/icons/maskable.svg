@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="webmux-title webmux-desc">
+<!-- Copyright (c) 2026 佐々木隆志 (Takashi Sasaki) <takashi316@gmail.com> (https://x.com/TakashiSasaki) -->
+<title id="webmux-title">Webmux MCP</title>
+<desc id="webmux-desc">複数の補完的な情報流を束ね、ひとつの窓口へ導くマルチプレクサ。</desc>
+<defs>
+  <linearGradient id="webmux-bg" x1="0" y1="0" x2="1" y2="1">
+    <stop stop-color="#4F3A7E"/><stop offset="1" stop-color="#261B47"/>
+  </linearGradient>
+  <radialGradient id="webmux-light" cx=".2" cy="0" r="1">
+    <stop stop-color="#FAD789" stop-opacity=".16"/><stop offset="1" stop-color="#FAD789" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+<rect width="256" height="256" rx="0" fill="url(#webmux-bg)"/>
+<rect width="256" height="256" rx="0" fill="url(#webmux-light)"/>
+<g transform="translate(128 128) scale(.92) translate(-128 -128)">
+  <g fill="none" stroke="#FAD789" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M62 66H84L130 118"/>
+    <path d="M62 107H92L130 125"/>
+    <path d="M62 149H92L130 131"/>
+    <path d="M62 190H84L130 138"/>
+  </g>
+  <g fill="#FAD789">
+    <circle cx="60" cy="66" r="10"/>
+    <circle cx="60" cy="107" r="10"/>
+    <circle cx="60" cy="149" r="10"/>
+    <circle cx="60" cy="190" r="10"/>
+  </g>
+  <circle cx="134" cy="128" r="18" fill="#F6FAFF"/>
+  <path d="M144 128H198M176 104L202 128L176 152" fill="none" stroke="#F6FAFF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>
