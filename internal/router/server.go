@@ -80,7 +80,7 @@ type RoutingMeta struct {
 	Mode              string                 `json:"mode,omitempty"`
 	BackendsQueried   []upstream.BackendName `json:"backends_queried"`
 	BackendsSucceeded []upstream.BackendName `json:"backends_succeeded"`
-	BackendsFailed    map[string]string      `json:"backends_failed,omitempty"`
+	BackendsFailed    map[string]any         `json:"backends_failed,omitempty"`
 	FallbackUsed      bool                   `json:"fallback_used,omitempty"`
 	FallbackReason    string                 `json:"fallback_reason,omitempty"`
 	CacheStatus       string                 `json:"cache_status,omitempty"`
@@ -97,7 +97,7 @@ type RoutingMeta struct {
 	BatchCount        int                    `json:"batch_count,omitempty"`
 	SucceededCount    int                    `json:"succeeded_count,omitempty"`
 	FailedCount       int                    `json:"failed_count,omitempty"`
-	FailedTargets     map[string]string      `json:"failed_targets,omitempty"`
+	FailedTargets     map[string]any         `json:"failed_targets,omitempty"`
 	Outcome           string                 `json:"outcome"`
 	Warnings          []string               `json:"warnings,omitempty"`
 	DurationMs        int64                  `json:"duration_ms"`
@@ -285,7 +285,7 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 				"routing": RoutingMeta{
 					ScopeResolved:   "x_trends",
 					BackendsQueried: []upstream.BackendName{upstream.BackendXScraper},
-					BackendsFailed:  map[string]string{string(upstream.BackendXScraper): errMsg},
+					BackendsFailed:  map[string]any{string(upstream.BackendXScraper): parseErrorValue(errMsg)},
 					Outcome:         "error",
 					DurationMs:      time.Since(start).Milliseconds(),
 				},
@@ -415,8 +415,9 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	wg.Wait()
 
 	var succeeded []upstream.BackendName
-	failed := make(map[string]string)
+	failed := make(map[string]any)
 	resp := make(map[string]any)
+	var webDataForDiscovery, rtDataForDiscovery any
 
 	var cacheStatus, retrievedAt, selectionMode, searchOutcome, nextCursor string
 	var hasMore *bool
@@ -424,11 +425,12 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	if runWeb {
 		if webErr != nil || (webOut != nil && webOut.IsError) {
 			msg := errString(webErr, webOut)
-			failed[string(upstream.BackendSearXNG)] = msg
+			failed[string(upstream.BackendSearXNG)] = parseErrorValue(msg)
 			warnings = append(warnings, "searxng failed: "+msg)
 		} else if webOut != nil {
 			succeeded = append(succeeded, upstream.BackendSearXNG)
 			resp["web"] = webOut.Data
+			webDataForDiscovery = webOut.Data
 			prov := extractProvenance(webOut.Data)
 			if prov.CacheStatus != "" {
 				cacheStatus = prov.CacheStatus
@@ -449,21 +451,23 @@ func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in S
 	if runRealtime {
 		if rtErr != nil || (rtOut != nil && rtOut.IsError) {
 			msg := errString(rtErr, rtOut)
-			failed[string(upstream.BackendYahooRealtime)] = msg
+			failed[string(upstream.BackendYahooRealtime)] = parseErrorValue(msg)
 			warnings = append(warnings, "yahoo-realtime failed: "+msg)
 		} else if rtOut != nil {
 			succeeded = append(succeeded, upstream.BackendYahooRealtime)
-			resp["realtime"] = rtOut.Data
-			if urls, sources := ExtractDiscoveredSources(rtOut.Data, 20); len(urls) > 0 {
-				resp["discovered_urls"] = urls
-				resp["discovered_sources"] = sources
-			}
+			rtDataForDiscovery = rtOut.Data
+			resp["realtime"] = compactRealtimePayload(rtOut.Data)
 			prov := extractProvenance(rtOut.Data)
 			if prov.NextCursor != "" {
 				nextCursor = prov.NextCursor
 				hasMore = prov.HasMore
 			}
 		}
+	}
+
+	if urls, sources := ExtractDiscoveredSourcesFromResults(webDataForDiscovery, rtDataForDiscovery, 25); len(urls) > 0 {
+		resp["discovered_urls"] = urls
+		resp["discovered_sources"] = sources
 	}
 
 	warnings = append(warnings, DetectSearchSyntaxWarnings(query, resolvedScope)...)
@@ -543,7 +547,7 @@ func (rt *Router) handleRead(ctx context.Context, _ *mcp.CallToolRequest, in Rea
 	_ = g.Wait()
 
 	succeededCount := 0
-	failedTargets := make(map[string]string)
+	failedTargets := make(map[string]any)
 	queriedSet := make(map[upstream.BackendName]bool)
 	succeededSet := make(map[upstream.BackendName]bool)
 	for i, e := range errs {
@@ -557,8 +561,8 @@ func (rt *Router) handleRead(ctx context.Context, _ *mcp.CallToolRequest, in Rea
 		}
 		if !e {
 			succeededCount++
-		} else if errStr, ok := items[i]["error"].(string); ok && errStr != "" {
-			failedTargets[rawTargets[i]] = errStr
+		} else if errVal, ok := items[i]["error"]; ok && errVal != nil {
+			failedTargets[rawTargets[i]] = errVal
 		} else {
 			failedTargets[rawTargets[i]] = "target read failed"
 		}
@@ -672,7 +676,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 
 		if callErr != nil || (out != nil && out.IsError) {
 			msg := errString(callErr, out)
-			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]string{string(upstream.BackendCrawl4AI): msg}, msg, start), true
+			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]any{string(upstream.BackendCrawl4AI): parseErrorValue(msg)}, msg, start), true
 		}
 		prov := extractProvenance(out.Data)
 		res := map[string]any{
@@ -766,7 +770,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 						Mode:              "get_realtime_post_detail",
 						BackendsQueried:   []upstream.BackendName{upstream.BackendXScraper, upstream.BackendYahooRealtime},
 						BackendsSucceeded: []upstream.BackendName{upstream.BackendYahooRealtime},
-						BackendsFailed:    map[string]string{string(upstream.BackendXScraper): primaryErr},
+						BackendsFailed:    map[string]any{string(upstream.BackendXScraper): parseErrorValue(primaryErr)},
 						FallbackUsed:      true,
 						FallbackReason:    primaryErr,
 						NextCursor:        prov.NextCursor,
@@ -786,16 +790,16 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			return singleErrorPayload(
 				ct,
 				[]upstream.BackendName{upstream.BackendXScraper, upstream.BackendYahooRealtime},
-				map[string]string{
-					string(upstream.BackendXScraper):      primaryErr,
-					string(upstream.BackendYahooRealtime): fbMsg,
+				map[string]any{
+					string(upstream.BackendXScraper):      parseErrorValue(primaryErr),
+					string(upstream.BackendYahooRealtime): parseErrorValue(fbMsg),
 				},
 				fmt.Sprintf("x-scraper failed (%s) and yahoo-realtime fallback failed (%s)", primaryErr, fbMsg),
 				start,
 			), true
 		}
 
-		return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendXScraper}, map[string]string{string(upstream.BackendXScraper): primaryErr}, primaryErr, start), true
+		return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendXScraper}, map[string]any{string(upstream.BackendXScraper): parseErrorValue(primaryErr)}, primaryErr, start), true
 
 	case TargetXProfile:
 		wantProfile := detail == "auto" || detail == "profile"
@@ -863,7 +867,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 
 		if !okAny {
 			joined := strings.Join(warnings, "; ")
-			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendXScraper}, map[string]string{string(upstream.BackendXScraper): joined}, joined, start), true
+			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendXScraper}, map[string]any{string(upstream.BackendXScraper): joined}, joined, start), true
 		}
 		outcome := "success"
 		if len(warnings) > 0 {
@@ -941,7 +945,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 
 		if callErr != nil || (out != nil && out.IsError) {
 			msg := errString(callErr, out)
-			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]string{string(upstream.BackendCrawl4AI): msg}, msg, start), true
+			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]any{string(upstream.BackendCrawl4AI): parseErrorValue(msg)}, msg, start), true
 		}
 		prov := extractProvenance(out.Data)
 		res := map[string]any{
@@ -1096,11 +1100,11 @@ func (rt *Router) handleInspect(ctx context.Context, _ *mcp.CallToolRequest, in 
 			"routing": RoutingMeta{
 				Mode:            mode,
 				BackendsQueried: []upstream.BackendName{backend},
-				BackendsFailed:  map[string]string{string(backend): msg},
+				BackendsFailed:  map[string]any{string(backend): parseErrorValue(msg)},
 				Outcome:         "error",
 				DurationMs:      time.Since(start).Milliseconds(),
 			},
-			"error": msg,
+			"error": parseErrorValue(msg),
 		}, true)
 	}
 
@@ -1128,7 +1132,7 @@ func effectiveCrawlCacheMode(cacheMode string, forceRefresh bool) string {
 	return ""
 }
 
-func singleErrorPayload(ct ClassifiedTarget, queried []upstream.BackendName, failed map[string]string, msg string, start time.Time) map[string]any {
+func singleErrorPayload(ct ClassifiedTarget, queried []upstream.BackendName, failed map[string]any, msg string, start time.Time) map[string]any {
 	return map[string]any{
 		"target": ct,
 		"routing": RoutingMeta{
@@ -1138,7 +1142,7 @@ func singleErrorPayload(ct ClassifiedTarget, queried []upstream.BackendName, fai
 			Outcome:         "error",
 			DurationMs:      time.Since(start).Milliseconds(),
 		},
-		"error": msg,
+		"error": parseErrorValue(msg),
 	}
 }
 

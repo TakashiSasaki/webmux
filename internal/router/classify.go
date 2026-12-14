@@ -7,8 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
-
-	"github.com/TakashiSasaki/webmux/internal/upstream"
 )
 
 // TargetKind describes the classified type of a webmux_read target.
@@ -205,11 +203,12 @@ func isXHost(host string) bool {
 	}
 }
 
-// DiscoveredSource describes an extracted URL with its domain and classified target kind.
+// DiscoveredSource describes an extracted URL with its domain, target kind, and source backend.
 type DiscoveredSource struct {
-	URL    string     `json:"url"`
-	Domain string     `json:"domain"`
-	Kind   TargetKind `json:"kind"`
+	URL           string     `json:"url"`
+	Domain        string     `json:"domain"`
+	Kind          TargetKind `json:"kind"`
+	SourceBackend string     `json:"source_backend,omitempty"`
 }
 
 // DetectSearchSyntaxWarnings warns when Yahoo! Realtime-specific query operators are used
@@ -236,16 +235,17 @@ func ExtractDiscoveredURLs(data any, maxCount int) []string {
 	return urls
 }
 
-// ExtractDiscoveredSources scans a decoded Yahoo! Realtime response payload and returns
-// both deduplicated URLs and structured source descriptors (url, domain, kind).
-func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSource) {
-	if data == nil || maxCount <= 0 {
+// ExtractDiscoveredSourcesFromResults extracts deduplicated URLs and structured sources
+// from both SearXNG (web) and Yahoo! Realtime (realtime) payloads.
+func ExtractDiscoveredSourcesFromResults(webData any, rtData any, maxCount int) ([]string, []DiscoveredSource) {
+	if maxCount <= 0 {
 		return nil, nil
 	}
 	seen := make(map[string]bool)
 	var urls []string
 	var sources []DiscoveredSource
-	add := func(u string) {
+
+	add := func(u string, backend string) {
 		u = strings.TrimRight(strings.TrimSpace(u), ".,;!?)]}＞」』】")
 		if u == "" || len(urls) >= maxCount {
 			return
@@ -260,7 +260,6 @@ func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSou
 		}
 		kind := TargetWebURL
 		if isXHost(h) {
-			// Canonicalize X status URLs and skip bare profile tracking links in discovered_urls.
 			m := xStatusPathRe.FindStringSubmatch(parsed.Path)
 			if len(m) != 3 {
 				return
@@ -278,20 +277,34 @@ func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSou
 		seen[u] = true
 		urls = append(urls, u)
 		sources = append(sources, DiscoveredSource{
-			URL:    u,
-			Domain: h,
-			Kind:   kind,
+			URL:           u,
+			Domain:        h,
+			Kind:          kind,
+			SourceBackend: backend,
 		})
 	}
 
-	var walk func(v any)
-	walk = func(v any) {
+	if wm, ok := webData.(map[string]any); ok && wm != nil {
+		for _, listKey := range []string{"result", "results"} {
+			if arr, ok := wm[listKey].([]any); ok {
+				for _, item := range arr {
+					if im, ok := item.(map[string]any); ok {
+						if u, ok := im["url"].(string); ok {
+							add(u, "web")
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var walkRT func(v any)
+	walkRT = func(v any) {
 		if len(urls) >= maxCount {
 			return
 		}
 		switch val := v.(type) {
 		case map[string]any:
-			// Construct canonical X status URL if id and screen_name/user exist.
 			idStr, _ := val["id"].(string)
 			screenName, _ := val["user_screen_name"].(string)
 			if screenName == "" {
@@ -299,31 +312,39 @@ func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSou
 			}
 			if tweetIDOnlyRe.MatchString(idStr) {
 				if screenName != "" {
-					add(fmt.Sprintf("https://x.com/%s/status/%s", screenName, idStr))
+					add(fmt.Sprintf("https://x.com/%s/status/%s", screenName, idStr), "realtime")
 				} else {
-					add(fmt.Sprintf("https://x.com/i/status/%s", idStr))
+					add(fmt.Sprintf("https://x.com/i/status/%s", idStr), "realtime")
 				}
 			}
 			for _, k := range []string{"url", "expanded_url", "tweet_url", "link"} {
 				if s, ok := val[k].(string); ok {
-					add(s)
+					add(s, "realtime")
 				}
 			}
 			for _, child := range val {
-				walk(child)
+				walkRT(child)
 			}
 		case []any:
 			for _, item := range val {
-				walk(item)
+				walkRT(item)
 			}
 		case string:
 			for _, match := range urlInTextRe.FindAllString(val, -1) {
-				add(match)
+				add(match, "realtime")
 			}
 		}
 	}
-	walk(data)
+	if rtData != nil {
+		walkRT(rtData)
+	}
 	return urls, sources
+}
+
+// ExtractDiscoveredSources scans a decoded Yahoo! Realtime response payload and returns
+// both deduplicated URLs and structured source descriptors (url, domain, kind).
+func ExtractDiscoveredSources(data any, maxCount int) ([]string, []DiscoveredSource) {
+	return ExtractDiscoveredSourcesFromResults(nil, data, maxCount)
 }
 
 type responseProvenance struct {
@@ -475,8 +496,80 @@ func extractLeadExcerpt(data any, maxRunes int) string {
 		return ""
 	}
 	runes := []rune(raw)
-	if len(runes) > maxRunes {
-		return string(runes[:maxRunes]) + "..."
+	if len(runes) <= maxRunes {
+		return raw
+	}
+
+	cut := string(runes[:maxRunes])
+	// Protect against cutting inside a Markdown link [label](url) or mid-line:
+	// walk back to the last complete line if the trailing line has an unclosed '[' or ']('.
+	if lastNL := strings.LastIndexByte(cut, '\n'); lastNL > len(cut)/2 {
+		tail := cut[lastNL+1:]
+		if strings.Count(tail, "[") > strings.Count(tail, "]") ||
+			strings.Count(tail, "(") > strings.Count(tail, ")") ||
+			strings.Contains(tail, "](") {
+			cut = strings.TrimRight(cut[:lastNL], " \t\r\n")
+		}
+	}
+	// If still ending inside an unclosed '[' or '](' on a single-line excerpt, trim before '['.
+	if openIdx := strings.LastIndexByte(cut, '['); openIdx > len(cut)/2 {
+		after := cut[openIdx:]
+		if strings.Count(after, "[") > strings.Count(after, "]") ||
+			strings.Count(after, "(") > strings.Count(after, ")") {
+			cut = strings.TrimRight(cut[:openIdx], " \t\r\n")
+		}
+	}
+	return cut + "..."
+}
+
+// compactRealtimePayload strips verbose Yahoo! internal UI/avatar fields from realtime.posts
+// to reduce token overhead while keeping post IDs, text, timestamps, author handles, and URLs.
+func compactRealtimePayload(data any) any {
+	m, ok := data.(map[string]any)
+	if !ok || m == nil {
+		return data
+	}
+	posts, ok := m["posts"].([]any)
+	if !ok {
+		return data
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	trimmedPosts := make([]any, 0, len(posts))
+	for _, item := range posts {
+		pm, ok := item.(map[string]any)
+		if !ok || pm == nil {
+			trimmedPosts = append(trimmedPosts, item)
+			continue
+		}
+		np := make(map[string]any, len(pm))
+		for k, v := range pm {
+			switch k {
+			case "detail_url", "detail_quote_url", "hashtag_urls", "badge",
+				"profile_image", "thumbnailImageUrl", "display_name_color",
+				"user_icon_url", "icon_url":
+				continue
+			default:
+				np[k] = v
+			}
+		}
+		trimmedPosts = append(trimmedPosts, np)
+	}
+	out["posts"] = trimmedPosts
+	return out
+}
+
+// parseErrorValue decodes a JSON error string into a structured object when valid,
+// preventing double-escaped JSON strings in failed_targets and backends_failed.
+func parseErrorValue(raw string) any {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		var parsed any
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			return parsed
+		}
 	}
 	return raw
 }
@@ -582,65 +675,4 @@ func normalizeXScraperMarkdown(data any) any {
 	s = strings.ReplaceAll(s, "use max_replies=", "use max_items=")
 	s = strings.ReplaceAll(s, "use refresh=true", "use force_refresh=true")
 	return s
-}
-
-func extractCrawlBatchMeta(data any, totalURLs int, durationMs int64) RoutingMeta {
-	meta := RoutingMeta{
-		TargetKind:        TargetWebURL,
-		BackendsQueried:   []upstream.BackendName{upstream.BackendCrawl4AI},
-		BackendsSucceeded: []upstream.BackendName{upstream.BackendCrawl4AI},
-		BatchCount:        totalURLs,
-		SucceededCount:    totalURLs,
-		Outcome:           "success",
-		DurationMs:        durationMs,
-	}
-	m, ok := data.(map[string]any)
-	if !ok || m == nil {
-		return meta
-	}
-	if n, ok := asInt(m["succeeded_count"]); ok {
-		meta.SucceededCount = n
-	}
-	if n, ok := asInt(m["failed_count"]); ok {
-		meta.FailedCount = n
-	}
-	partial, _ := m["partial_failure"].(bool)
-	failedTargets := make(map[string]string)
-	if results, ok := m["results"].([]any); ok {
-		for _, item := range results {
-			rm, ok := item.(map[string]any)
-			if !ok || rm == nil {
-				continue
-			}
-			succ, hasSucc := rm["success"].(bool)
-			errMsg, _ := rm["error"].(string)
-			statusCode, _ := asInt(rm["status_code"])
-			if (hasSucc && !succ) || errMsg != "" || statusCode >= 400 {
-				u, _ := rm["url"].(string)
-				if u == "" {
-					u = "unknown_url"
-				}
-				if errMsg == "" {
-					if statusCode >= 400 {
-						errMsg = fmt.Sprintf("HTTP %d", statusCode)
-					} else {
-						errMsg = "crawl failed"
-					}
-				}
-				failedTargets[u] = errMsg
-			}
-		}
-	}
-	if len(failedTargets) > 0 {
-		meta.FailedTargets = failedTargets
-		if meta.FailedCount == 0 {
-			meta.FailedCount = len(failedTargets)
-		}
-	}
-	if meta.SucceededCount == 0 && meta.FailedCount > 0 {
-		meta.Outcome = "error"
-	} else if partial || meta.FailedCount > 0 {
-		meta.Outcome = "partial"
-	}
-	return meta
 }

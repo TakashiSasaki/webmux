@@ -122,6 +122,9 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 						"id":               "1900000000000000123",
 						"user_screen_name": "news_jp",
 						"text":             "速報記事 https://example.jp/breaking",
+						"detail_url":       "/realtime/search/tweet/1900000000000000123",
+						"profile_image":    "https://pbs.twimg.com/profile_images/1.jpg",
+						"badge":            map[string]any{"show": false},
 					},
 				},
 			})
@@ -218,7 +221,7 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		}
 		mcp.AddTool(s, &mcp.Tool{Name: "md", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mdIn) (*mcp.CallToolResult, any, error) {
 			if strings.Contains(in.URL, "fail") {
-				return nil, nil, errors.New("404 not found")
+				return nil, nil, errors.New(`{"error":{"code":"target_not_found","status_code":404}}`)
 			}
 			if in.Mode == "outline" {
 				b, _ := json.Marshal(map[string]any{
@@ -228,8 +231,9 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 				})
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
 			}
+			longPrefix := strings.Repeat("a", 770) + "\n" + "[Access Ranking](https://example.com/very-long-ranking-path-that-would-cut)"
 			b, _ := json.Marshal(map[string]any{
-				"markdown":     "# Article Title\nOpening summary paragraph.",
+				"markdown":     "# Article Title\nOpening summary paragraph.\n" + longPrefix,
 				"source_url":   in.URL,
 				"filter_type":  in.FilterType,
 				"total_chars":  25000,
@@ -338,11 +342,17 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	}
 	txtJP := resSearchJP.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(txtJP, "https://example.jp/breaking") ||
+		!strings.Contains(txtJP, "https://example.com/1") ||
+		!strings.Contains(txtJP, `"source_backend": "web"`) ||
+		!strings.Contains(txtJP, `"source_backend": "realtime"`) ||
 		!strings.Contains(txtJP, "duckduckgo web") ||
 		!strings.Contains(txtJP, `"discovered_sources"`) ||
 		!strings.Contains(txtJP, `"selection_mode": "japanese_web_profile"`) ||
 		!strings.Contains(txtJP, `"domain": "example.jp"`) {
-		t.Fatalf("expected extracted URL, discovered_sources, selection_mode, and normalized duckduckgo web in response: %s", txtJP)
+		t.Fatalf("expected web+realtime discovered_sources, selection_mode, and normalized duckduckgo web in response: %s", txtJP)
+	}
+	if strings.Contains(txtJP, `"detail_url"`) || strings.Contains(txtJP, `"profile_image"`) {
+		t.Fatalf("expected noisy Yahoo UI fields to be stripped from realtime.posts: %s", txtJP)
 	}
 
 	// Case A2: Yahoo operator with scope='web' emits syntax warning.
@@ -432,13 +442,13 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		t.Fatalf("expected plain-web partial batch to return isError=false: err=%v res=%#v", err, resCrawlBatch)
 	}
 	crawlBatchTxt := resCrawlBatch.Content[0].(*mcp.TextContent).Text
-	for _, want := range []string{`"outcome": "partial"`, `"succeeded_count": 1`, `"failed_count": 1`, `"https://example.com/fail":`, `"items"`} {
+	for _, want := range []string{`"outcome": "partial"`, `"succeeded_count": 1`, `"failed_count": 1`, `"https://example.com/fail":`, `"code": "target_not_found"`, `"items"`} {
 		if !strings.Contains(crawlBatchTxt, want) {
 			t.Fatalf("expected %s in plain-web batch response: %s", want, crawlBatchTxt)
 		}
 	}
 
-	// Case C4: detail='outline' returns both headings and lead_excerpt.
+	// Case C4: detail='outline' returns both headings and lead_excerpt without cutting inside a Markdown link.
 	resOutline, err := sess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "webmux_read",
 		Arguments: map[string]any{"target": "https://example.com/long", "detail": "outline"},
@@ -449,6 +459,9 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	outlineTxt := resOutline.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(outlineTxt, `"lead_excerpt"`) || !strings.Contains(outlineTxt, "Opening summary paragraph.") {
 		t.Fatalf("expected lead_excerpt in outline response: %s", outlineTxt)
+	}
+	if strings.Contains(outlineTxt, "[Access Ranking](") {
+		t.Fatalf("expected incomplete trailing Markdown link to be trimmed from lead_excerpt: %s", outlineTxt)
 	}
 
 	// Case C5: detail='conversation' surfaces returned_count, total_count, truncated.
