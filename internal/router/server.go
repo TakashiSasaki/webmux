@@ -136,7 +136,7 @@ func (rt *Router) NewMCPServer() (*mcp.Server, error) {
 
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:       "webmux",
-		Title:      "Webmux Complementary Web & Social Router",
+		Title:      "Webmux",
 		Version:    version.String(),
 		WebsiteURL: rt.websiteURL,
 		Icons:      rt.serverIcons,
