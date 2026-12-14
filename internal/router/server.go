@@ -645,34 +645,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 		if in.ChunkSize > 0 {
 			args["chunk_size"] = in.ChunkSize
 		}
-		var (
-			out        *upstream.CallOutput
-			callErr    error
-			excerptOut *upstream.CallOutput
-			wg         sync.WaitGroup
-		)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			out, callErr = rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "read_document", args)
-		}()
-		if detail == "outline" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				exArgs := map[string]any{
-					"document_id": ct.DocumentID,
-					"offset":      0,
-					"chunk_size":  800,
-				}
-				exOut, exErr := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "read_document", exArgs)
-				if exErr == nil && exOut != nil && !exOut.IsError {
-					excerptOut = exOut
-				}
-			}()
-		}
-		wg.Wait()
-
+		out, callErr := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "read_document", args)
 		if callErr != nil || (out != nil && out.IsError) {
 			msg := errString(callErr, out)
 			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]any{string(upstream.BackendCrawl4AI): parseErrorValue(msg)}, msg, start), true
@@ -694,9 +667,21 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			},
 			"document": out.Data,
 		}
-		if excerptOut != nil {
-			if ex := extractLeadExcerpt(excerptOut.Data, 800); ex != "" {
+		if dm, ok := out.Data.(map[string]any); ok {
+			if ex, ok := dm["lead_excerpt"].(string); ok && ex != "" {
 				res["lead_excerpt"] = ex
+			}
+		}
+		if _, has := res["lead_excerpt"]; !has && detail == "outline" {
+			exArgs := map[string]any{
+				"document_id": ct.DocumentID,
+				"offset":      0,
+				"chunk_size":  800,
+			}
+			if exOut, exErr := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "read_document", exArgs); exErr == nil && exOut != nil && !exOut.IsError {
+				if ex := extractLeadExcerpt(exOut.Data, 800); ex != "" {
+					res["lead_excerpt"] = ex
+				}
 			}
 		}
 		return res, false
@@ -724,7 +709,10 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 
 		out, callErr := rt.caller.CallTool(ctx, upstream.BackendXScraper, toolName, args)
 		if callErr == nil && out != nil && !out.IsError {
-			prov := extractProvenance(out.Data)
+			prov := extractProvenance(out.StructuredContent)
+			if prov.RetrievedAt == "" && prov.ReturnedCount == nil {
+				prov = extractProvenance(out.Data)
+			}
 			applyTruncationHint(&prov, maxItems)
 			return map[string]any{
 				"target": ct,
@@ -908,40 +896,7 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			args["cache_mode"] = cm
 		}
 
-		var (
-			out        *upstream.CallOutput
-			callErr    error
-			excerptOut *upstream.CallOutput
-			wg         sync.WaitGroup
-		)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			out, callErr = rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "md", args)
-		}()
-		if detail == "outline" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				exArgs := map[string]any{
-					"url":        ct.URL,
-					"offset":     0,
-					"chunk_size": 800,
-				}
-				if in.FilterType != "" {
-					exArgs["filter_type"] = in.FilterType
-				}
-				if cm := effectiveCrawlCacheMode(in.CacheMode, in.ForceRefresh); cm != "" {
-					exArgs["cache_mode"] = cm
-				}
-				exOut, exErr := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "md", exArgs)
-				if exErr == nil && exOut != nil && !exOut.IsError {
-					excerptOut = exOut
-				}
-			}()
-		}
-		wg.Wait()
-
+		out, callErr := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "md", args)
 		if callErr != nil || (out != nil && out.IsError) {
 			msg := errString(callErr, out)
 			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]any{string(upstream.BackendCrawl4AI): parseErrorValue(msg)}, msg, start), true
@@ -964,9 +919,27 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			},
 			"page": out.Data,
 		}
-		if excerptOut != nil {
-			if ex := extractLeadExcerpt(excerptOut.Data, 800); ex != "" {
+		if pm, ok := out.Data.(map[string]any); ok {
+			if ex, ok := pm["lead_excerpt"].(string); ok && ex != "" {
 				res["lead_excerpt"] = ex
+			}
+		}
+		if _, has := res["lead_excerpt"]; !has && detail == "outline" {
+			exArgs := map[string]any{
+				"url":        ct.URL,
+				"offset":     0,
+				"chunk_size": 800,
+			}
+			if in.FilterType != "" {
+				exArgs["filter_type"] = in.FilterType
+			}
+			if cm := effectiveCrawlCacheMode(in.CacheMode, in.ForceRefresh); cm != "" {
+				exArgs["cache_mode"] = cm
+			}
+			if exOut, exErr := rt.caller.CallTool(ctx, upstream.BackendCrawl4AI, "md", exArgs); exErr == nil && exOut != nil && !exOut.IsError {
+				if ex := extractLeadExcerpt(exOut.Data, 800); ex != "" {
+					res["lead_excerpt"] = ex
+				}
 			}
 		}
 		return res, false

@@ -54,12 +54,13 @@ func envOrDefault(key, fallback string) string {
 
 // CallOutput represents a normalized upstream MCP tool response.
 type CallOutput struct {
-	Backend    BackendName    `json:"backend"`
-	Tool       string         `json:"tool"`
-	IsError    bool           `json:"is_error,omitempty"`
-	Data       any            `json:"data,omitempty"`
-	Meta       map[string]any `json:"meta,omitempty"`
-	DurationMs int64          `json:"duration_ms"`
+	Backend           BackendName    `json:"backend"`
+	Tool              string         `json:"tool"`
+	IsError           bool           `json:"is_error,omitempty"`
+	Data              any            `json:"data,omitempty"`
+	StructuredContent any            `json:"structured_content,omitempty"`
+	Meta              map[string]any `json:"meta,omitempty"`
+	DurationMs        int64          `json:"duration_ms"`
 }
 
 // Caller abstracts upstream MCP tool invocation for production and testing.
@@ -241,8 +242,11 @@ func NormalizeCallToolResult(backend BackendName, tool string, res *mcp.CallTool
 	}
 
 	if res.StructuredContent != nil {
-		out.Data = res.StructuredContent
-		return out
+		out.StructuredContent = res.StructuredContent
+		if backend != BackendXScraper {
+			out.Data = res.StructuredContent
+			return out
+		}
 	}
 
 	var texts []string
