@@ -233,6 +233,7 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 			}
 			longPrefix := strings.Repeat("a", 770) + "\n" + "[Access Ranking](https://example.com/very-long-ranking-path-that-would-cut)"
 			b, _ := json.Marshal(map[string]any{
+				"document_id":  strings.Repeat("a", 64),
 				"markdown":     "# Article Title\nOpening summary paragraph.\n" + longPrefix,
 				"source_url":   in.URL,
 				"filter_type":  in.FilterType,
@@ -414,7 +415,7 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 		t.Fatalf("webmux_read Web URL failed: err=%v", err)
 	}
 	webTxt := resWebRead.Content[0].(*mcp.TextContent).Text
-	for _, want := range []string{`"cache_status": "hit"`, `"retrieved_at": "2026-12-14T10:00:00Z"`, `"total_chars": 25000`, `"has_more": true`, `"next_offset": 10000`, `"filter_type": "fit"`} {
+	for _, want := range []string{`"cache_status": "hit"`, `"retrieved_at": "2026-12-14T10:00:00Z"`, `"total_chars": 25000`, `"has_more": true`, `"next_offset": 10000`, `"filter_type": "fit"`, `"continuation_hint": "webmux_read(target=` + `\"` + strings.Repeat("a", 64) + `\"` + `, offset=10000)"`} {
 		if !strings.Contains(webTxt, want) {
 			t.Fatalf("expected %s in webmux_read response: %s", want, webTxt)
 		}

@@ -22,7 +22,7 @@ const serverInstructions = "Complementary Web and social retrieval multiplexer (
 
 const searchToolDescription = "Complementary multi-source search across SearXNG (meta-web search), Yahoo! Realtime Search (recent Japanese X/Twitter posts), and X trending topics. IMPORTANT: If you already have a specific Web URL or X/Twitter post URL, call webmux_read(target=...) directly instead of webmux_search. With scope='auto' (default), queries containing Japanese text, #hashtags, or @handles automatically query SearXNG and Yahoo! Realtime in parallel in a single turn; English-only queries default to SearXNG. When engines, categories, and language are omitted on Japanese queries, SearXNG applies its automatic japanese_web_profile (reported in routing.selection_mode); pass explicit engines, categories, or language to override it. Use time_range ('day', 'week', 'month', 'year') when researching recent updates."
 
-const readToolDescription = "Unified reader for Web pages, PDFs, X (Twitter) posts/threads/conversations, X user profiles/@handles, or saved Crawl4AI document_ids. Provide either 'target' (single) or 'targets' (batch). By target kind: X posts use detail ('thread' default, 'conversation', 'post'), max_items, include_media, force_refresh, and auto-fall back to Yahoo! Realtime Search on failure; @handles use detail ('auto' combines profile+timeline, 'profile', 'timeline'); Web URLs / document_ids use detail ('auto' or 'outline'), filter_type, query, section_id, offset, chunk_size, and cache_mode."
+const readToolDescription = "Unified reader for Web pages, PDFs, X (Twitter) posts/threads/conversations, X user profiles/@handles, or saved Crawl4AI document_ids. Provide either 'target' (single) or 'targets' (batch). For saved document_id continuation, pass the 64-char hex document_id in 'target' (there is no separate 'document_id' parameter) along with 'offset' or 'section_id'. By target kind: X posts use detail ('thread' default, 'conversation', 'post'), max_items, include_media, force_refresh, and auto-fall back to Yahoo! Realtime Search on failure; @handles use detail ('auto' combines profile+timeline, 'profile', 'timeline'); Web URLs / document_ids use detail ('auto' or 'outline' to inspect headings/section_ids first), filter_type, query, section_id, offset, chunk_size, and cache_mode."
 
 const inspectToolDescription = "Specialized inspection, visual capture, media, OCR, and structured DOM extraction tool. Requires 'url' and 'mode'. Mode-specific parameters: 'ocr' uses optional lang and photo_index; 'media' uses optional include_inline and force_refresh; 'screenshot' and 'pdf' use optional include_inline; 'selector' requires selector (CSS) and uses optional offset, limit, wait_for_selector, cache_mode; 'json' requires json_schema and uses optional selector (base_selector), wait_for_selector, cache_mode; 'html' uses optional offset, limit, cache_mode."
 
@@ -93,6 +93,8 @@ type RoutingMeta struct {
 	HasMore           *bool                  `json:"has_more,omitempty"`
 	NextOffset        *int                   `json:"next_offset,omitempty"`
 	NextCursor        string                 `json:"next_cursor,omitempty"`
+	DocumentID        string                 `json:"document_id,omitempty"`
+	ContinuationHint  string                 `json:"continuation_hint,omitempty"`
 	HasMedia          *bool                  `json:"has_media,omitempty"`
 	ReturnedCount     *int                   `json:"returned_count,omitempty"`
 	TotalCount        *int                   `json:"total_count,omitempty"`
@@ -667,6 +669,16 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]any{string(upstream.BackendCrawl4AI): parseErrorValue(msg)}, msg, start), true
 		}
 		prov := extractProvenance(out.Data)
+		docID := ct.DocumentID
+		if prov.DocumentID != "" {
+			docID = prov.DocumentID
+		}
+		var contHint string
+		if prov.HasMore != nil && *prov.HasMore && prov.NextOffset != nil && docID != "" {
+			contHint = fmt.Sprintf("webmux_read(target=%q, offset=%d)", docID, *prov.NextOffset)
+		} else if detail == "outline" && docID != "" {
+			contHint = fmt.Sprintf("webmux_read(target=%q, section_id=\"<section_id>\")", docID)
+		}
 		res := map[string]any{
 			"target": ct,
 			"routing": RoutingMeta{
@@ -678,6 +690,8 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 				TotalChars:        prov.TotalChars,
 				HasMore:           prov.HasMore,
 				NextOffset:        prov.NextOffset,
+				DocumentID:        docID,
+				ContinuationHint:  contHint,
 				Outcome:           "success",
 				DurationMs:        time.Since(start).Milliseconds(),
 			},
@@ -918,6 +932,12 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 			return singleErrorPayload(ct, []upstream.BackendName{upstream.BackendCrawl4AI}, map[string]any{string(upstream.BackendCrawl4AI): parseErrorValue(msg)}, msg, start), true
 		}
 		prov := extractProvenance(out.Data)
+		var contHint string
+		if prov.HasMore != nil && *prov.HasMore && prov.NextOffset != nil && prov.DocumentID != "" {
+			contHint = fmt.Sprintf("webmux_read(target=%q, offset=%d)", prov.DocumentID, *prov.NextOffset)
+		} else if detail == "outline" && prov.DocumentID != "" {
+			contHint = fmt.Sprintf("webmux_read(target=%q, section_id=\"<section_id>\")", prov.DocumentID)
+		}
 		res := map[string]any{
 			"target": ct,
 			"routing": RoutingMeta{
@@ -930,6 +950,8 @@ func (rt *Router) readSingleTarget(ctx context.Context, raw string, in ReadInput
 				TotalChars:        prov.TotalChars,
 				HasMore:           prov.HasMore,
 				NextOffset:        prov.NextOffset,
+				DocumentID:        prov.DocumentID,
+				ContinuationHint:  contHint,
 				Outcome:           "success",
 				DurationMs:        time.Since(start).Milliseconds(),
 			},

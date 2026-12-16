@@ -441,6 +441,7 @@ type responseProvenance struct {
 	HasMore       *bool
 	NextOffset    *int
 	NextCursor    string
+	DocumentID    string
 	HasMedia      *bool
 	ReturnedCount *int
 	TotalCount    *int
@@ -503,6 +504,9 @@ func extractProvenance(data any) responseProvenance {
 		}
 	}
 
+	if s, ok := m["document_id"].(string); ok && s != "" {
+		p.DocumentID = s
+	}
 	if n, ok := asInt(m["total_chars"]); ok {
 		p.TotalChars = &n
 	}
