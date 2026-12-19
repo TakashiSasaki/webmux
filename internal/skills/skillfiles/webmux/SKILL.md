@@ -29,7 +29,7 @@ Read `references/backends.md` when you need backend-specific query syntax, engin
 
 3. **Visual Capture, Media, OCR & Structured Extraction (`webmux_inspect`)**
    - Use `webmux_inspect` when plain text/markdown reading is insufficient:
-     - `mode="ocr"`: Runs Tesseract OCR on images inside an X post or any direct image URL (`lang="jpn+eng"` supported).
+     - `mode="ocr"`: Runs Tesseract OCR on images inside an X post or any direct image URL (`lang="eng+jpn"` recommended for mixed text; `jpn` for Japanese-only text).
      - `mode="media"`: Lists direct image/video URLs and metadata attached to an X post.
      - `mode="screenshot"` / `mode="pdf"`: Captures a live PNG screenshot or PDF artifact URL via Crawl4AI.
      - `mode="selector"` / `mode="json"` / `mode="html"`: Extracts specific DOM elements by CSS selector, JSON schema, or raw HTML chunks.

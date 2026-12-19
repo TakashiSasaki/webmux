@@ -69,6 +69,7 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	var searxCalls atomic.Int32
 	var yahooCalls atomic.Int32
 	var failXScraper atomic.Bool
+	var receivedOCRLang atomic.Value
 
 	// 1. Mock SearXNG MCP
 	searxSrv := buildMockUpstreamServer(t, "mock-searxng", func(s *mcp.Server) {
@@ -197,6 +198,7 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 			OutputDir    string `json:"output_dir,omitempty"`
 		}
 		mcp.AddTool(s, &mcp.Tool{Name: "analyze_media", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mediaIn) (*mcp.CallToolResult, any, error) {
+			receivedOCRLang.Store(in.Lang)
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"ocr_text":"extracted text"}`}}}, nil, nil
 		})
 		mcp.AddTool(s, &mcp.Tool{Name: "download_media", Description: "mock"}, func(_ context.Context, _ *mcp.CallToolRequest, in mediaIn) (*mcp.CallToolResult, any, error) {
@@ -552,10 +554,14 @@ func TestEndToEndRouterOverStreamableHTTP(t *testing.T) {
 	// Case F: webmux_inspect OCR and media.
 	resInspect, err := sess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "webmux_inspect",
-		Arguments: map[string]any{"url": "https://example.com/chart.png", "mode": "ocr", "lang": "jpn+eng"},
+		Arguments: map[string]any{"url": "https://example.com/chart.png", "mode": "ocr", "lang": "eng+jpn"},
 	})
 	if err != nil || resInspect.IsError || !strings.Contains(resInspect.Content[0].(*mcp.TextContent).Text, "extracted text") {
 		t.Fatalf("webmux_inspect ocr failed: err=%v res=%#v", err, resInspect)
+	}
+
+	if lang, ok := receivedOCRLang.Load().(string); !ok || lang != "eng+jpn" {
+		t.Fatalf("expected OCR language to be forwarded unchanged, got %#v", receivedOCRLang.Load())
 	}
 
 	// Case G: Default serverInfo.icons advertises embedded data: PNG + SVG icons,

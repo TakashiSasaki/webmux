@@ -66,7 +66,7 @@ type InspectInput struct {
 	Scope           string         `json:"scope,omitempty" jsonschema:"DOM scope for mode='selector': 'all' (default) or 'main' (prioritizes article/main/[role='main'])."`
 	SkipEmpty       bool           `json:"skip_empty,omitempty" jsonschema:"For mode='selector', exclude elements with empty text/attribute before pagination."`
 	SkipEmptyItems  bool           `json:"skip_empty_items,omitempty" jsonschema:"For mode='json' array schemas, drop empty items or items missing required fields before validation."`
-	Lang            string         `json:"lang,omitempty" jsonschema:"OCR language code for mode='ocr' (e.g. 'jpn+eng', 'eng', 'jpn')."`
+	Lang            string         `json:"lang,omitempty" jsonschema:"OCR language code for mode='ocr' (e.g. 'eng+jpn' recommended, 'jpn', or 'eng')."`
 	PhotoIndex      int            `json:"photo_index,omitempty" jsonschema:"1-based photo index when running mode='ocr' on a multi-image X post."`
 	IncludeInline   bool           `json:"include_inline,omitempty" jsonschema:"If true, include inline image/base64 payload where supported (default false to conserve context tokens)."`
 	Offset          int            `json:"offset,omitempty" jsonschema:"Offset for mode='html' or mode='selector'."`
@@ -1134,7 +1134,7 @@ func (rt *Router) handleInspect(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if mode == "ocr" {
 		if sc, ok := out.StructuredContent.(map[string]any); ok {
 			if low, ok := sc["low_confidence"].(bool); ok && low {
-				inspectWarnings = append(inspectWarnings, "OCR confidence is low; consider retrying with lang='jpn+eng' or include_inline=true (or mode='media') to inspect the image directly")
+				inspectWarnings = append(inspectWarnings, "OCR confidence is low; consider retrying with lang='eng+jpn' or include_inline=true (or mode='media') to inspect the image directly")
 			}
 		}
 	}
