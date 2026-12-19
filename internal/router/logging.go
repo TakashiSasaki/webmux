@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/TakashiSasaki/webmux/internal/upstream"
 )
 
 type rpcLogMeta struct {
@@ -79,6 +80,16 @@ func wrapMCPLogging(next http.Handler) http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 
 		meta := parseRPCLogMeta(bodyBytes)
+		correlationID := ""
+		if meta.Method == "tools/call" || meta.Method == "resources/read" {
+			correlatedContext, id, idErr := upstream.EnsureCorrelationID(r.Context())
+			if idErr != nil {
+				log.Printf("correlation_id_generation_failed method=%s", meta.Method)
+			} else {
+				r = r.WithContext(correlatedContext)
+				correlationID = id
+			}
+		}
 		rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 
@@ -92,7 +103,9 @@ func wrapMCPLogging(next http.Handler) http.Handler {
 			"http":    rec.status,
 			"outcome": outcome,
 			"ms":      time.Since(start).Milliseconds(),
-			"client":  extractClientIP(r),
+		}
+		if correlationID != "" {
+			entry["correlation_id"] = correlationID
 		}
 		if meta.ID != nil {
 			entry["id"] = meta.ID
@@ -164,18 +177,4 @@ func isRoutineDiscoveryMethod(method string) bool {
 	default:
 		return false
 	}
-}
-
-func extractClientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
-		}
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
 }

@@ -212,7 +212,11 @@ func (rt *Router) registerResources(s *mcp.Server) {
 		Description: "Supported and enabled SearXNG search engines queried from the searxng backend.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		out, err := rt.caller.CallTool(ctx, upstream.BackendSearXNG, "searxng_list_engines", map[string]any{})
+		correlatedContext, _, corrErr := upstream.EnsureCorrelationID(ctx)
+		if corrErr != nil {
+			return nil, fmt.Errorf("create correlation ID: %w", corrErr)
+		}
+		out, err := rt.caller.CallTool(correlatedContext, upstream.BackendSearXNG, "searxng_list_engines", map[string]any{})
 		if err != nil {
 			return nil, err
 		}
@@ -248,21 +252,21 @@ func (rt *Router) registerTools(s *mcp.Server) {
 		Title:       "Complementary Multi-Source Web & Realtime Social Search",
 		Description: searchToolDescription,
 		Annotations: readOnlyAnnotations,
-	}, rt.handleSearch)
+	}, withCorrelationID(rt.handleSearch))
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "webmux_read",
 		Title:       "Unified Web, PDF, X Thread/Profile & Document Reader",
 		Description: readToolDescription,
 		Annotations: readOnlyAnnotations,
-	}, rt.handleRead)
+	}, withCorrelationID(rt.handleRead))
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "webmux_inspect",
 		Title:       "Visual Capture, Media, OCR & Structured DOM Inspector",
 		Description: inspectToolDescription,
 		Annotations: readOnlyAnnotations,
-	}, rt.handleInspect)
+	}, withCorrelationID(rt.handleInspect))
 }
 
 func (rt *Router) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in SearchInput) (*mcp.CallToolResult, any, error) {

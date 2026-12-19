@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -189,47 +190,210 @@ func (p *Pool) invalidateSession(bc *backendConn, target *mcp.ClientSession) {
 }
 
 // CallTool invokes a tool on the named upstream MCP backend, reconnecting once if a
-// cached session encounters a stale transport error.
+// cached session encounters a stale transport error. Each call carries an opaque
+// correlation ID in MCP _meta and emits a privacy-safe backend_call log record.
 func (p *Pool) CallTool(ctx context.Context, backend BackendName, tool string, args map[string]any) (*CallOutput, error) {
-	bc, ok := p.backends[backend]
-	if !ok || strings.TrimSpace(bc.endpoint) == "" {
-		return nil, fmt.Errorf("backend %q is not configured", backend)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-
+	started := time.Now()
 	callCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && p.cfg.DefaultTimeout > 0 {
 		callCtx, cancel = context.WithTimeout(ctx, p.cfg.DefaultTimeout)
 		defer cancel()
 	}
+	callCtx, correlationID, idErr := EnsureCorrelationID(callCtx)
+	if idErr != nil {
+		callErr := fmt.Errorf("generate correlation ID: %w", idErr)
+		logBackendCall("", backend, tool, nil, callErr, time.Since(started))
+		return nil, callErr
+	}
 
-	start := time.Now()
-	sess, err := p.getOrConnect(callCtx, bc)
+	out, callErr := p.callTool(callCtx, backend, tool, args)
+	logBackendCall(correlationID, backend, tool, out, callErr, time.Since(started))
+	return out, callErr
+}
+
+func (p *Pool) callTool(ctx context.Context, backend BackendName, tool string, args map[string]any) (*CallOutput, error) {
+	bc, ok := p.backends[backend]
+	if !ok || strings.TrimSpace(bc.endpoint) == "" {
+		return nil, fmt.Errorf("backend %q is not configured", backend)
+	}
+
+	sess, err := p.getOrConnect(ctx, bc)
 	if err != nil {
 		return nil, fmt.Errorf("connect %s (%s): %w", backend, bc.endpoint, err)
 	}
 
-	res, err := sess.CallTool(callCtx, &mcp.CallToolParams{
+	params := &mcp.CallToolParams{
+		Meta:      mcp.Meta{CorrelationMetaKey: correlationIDFromContext(ctx)},
 		Name:      tool,
 		Arguments: args,
-	})
-	if err != nil && callCtx.Err() == nil {
+	}
+	start := time.Now()
+	res, err := sess.CallTool(ctx, params)
+	if err != nil && ctx.Err() == nil {
 		// Reconnect once in case the upstream stateless/stateful session reset.
 		p.invalidateSession(bc, sess)
-		sess, err = p.getOrConnect(callCtx, bc)
+		sess, err = p.getOrConnect(ctx, bc)
 		if err != nil {
 			return nil, fmt.Errorf("reconnect %s (%s): %w", backend, bc.endpoint, err)
 		}
-		res, err = sess.CallTool(callCtx, &mcp.CallToolParams{
-			Name:      tool,
-			Arguments: args,
-		})
+		res, err = sess.CallTool(ctx, params)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("call %s.%s: %w", backend, tool, err)
 	}
 
 	return NormalizeCallToolResult(backend, tool, res, time.Since(start)), nil
+}
+
+func logBackendCall(correlationID string, backend BackendName, tool string, out *CallOutput, err error, duration time.Duration) {
+	entry := map[string]any{
+		"event":       "backend_call",
+		"backend":     backend,
+		"tool":        tool,
+		"outcome":     "success",
+		"duration_ms": duration.Milliseconds(),
+	}
+	if IsValidCorrelationID(correlationID) {
+		entry["correlation_id"] = correlationID
+	}
+	if err != nil {
+		entry["outcome"] = "rpc_error"
+		code, reason, retryable := safeTransportError(err)
+		entry["error_code"] = code
+		entry["error_reason"] = reason
+		entry["retryable"] = retryable
+	} else if out == nil {
+		entry["outcome"] = "empty_response"
+		entry["error_code"] = "upstream_empty_response"
+		entry["error_reason"] = "empty_response"
+	} else if out.IsError {
+		entry["outcome"] = "tool_error"
+		for key, value := range safeBackendErrorFields(out) {
+			entry[key] = value
+		}
+	}
+	encoded, marshalErr := json.Marshal(entry)
+	if marshalErr == nil {
+		log.Printf("backend_call %s", encoded)
+	}
+}
+
+// These identifiers are fixed values emitted by the owned upstreams. Unknown
+// backend-provided tokens fall back to the generic fields below.
+var safeBackendErrorCodes = map[string]struct{}{
+	"BACKEND_CONFIGURATION":      {},
+	"BACKEND_HTTP_ERROR":         {},
+	"BACKEND_UNAVAILABLE":        {},
+	"ENGINE_UNAVAILABLE":         {},
+	"ENGINE_UNSUPPORTED":         {},
+	"INTERNAL_ERROR":             {},
+	"INVALID_ARGUMENTS":          {},
+	"INVALID_BACKEND_RESPONSE":   {},
+	"MISSING_RESULTS":            {},
+	"QUERY_TOO_LONG":             {},
+	"UPSTREAM_ACCESS_DENIED":     {},
+	"UPSTREAM_API_ERROR":         {},
+	"UPSTREAM_CAPTCHA":           {},
+	"UPSTREAM_ENGINE_FAILURE":    {},
+	"UPSTREAM_QUERY_UNSUPPORTED": {},
+	"UPSTREAM_RATE_LIMITED":      {},
+	"UPSTREAM_TIMEOUT":           {},
+	"invalid_tweet_url":          {},
+	"profile_unavailable":        {},
+	"rate_limited":               {},
+	"upstream_cancelled":         {},
+	"upstream_error":             {},
+	"upstream_http_error":        {},
+	"upstream_timeout":           {},
+	"upstream_transport_error":   {},
+}
+
+var safeBackendErrorReasons = map[string]struct{}{
+	"context_cancelled":     {},
+	"cooldown_active":       {},
+	"deadline_exceeded":     {},
+	"http_status":           {},
+	"invalid_target":        {},
+	"provider_rate_limited": {},
+	"request_failed":        {},
+	"upstream_500":          {},
+}
+
+func safeBackendErrorFields(out *CallOutput) map[string]any {
+	fields := map[string]any{
+		"error_code":   "upstream_tool_error",
+		"error_reason": "unclassified",
+	}
+	if out == nil {
+		return fields
+	}
+	candidates := []any{out.StructuredContent, out.Data, out.Meta}
+	for _, candidate := range candidates {
+		root, ok := candidate.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"error", "searxng.moukaeritai.work/error"} {
+			if nested, ok := root[key].(map[string]any); ok {
+				root = nested
+				break
+			}
+		}
+		if code := safeErrorToken(root["code"], safeBackendErrorCodes); code != "" {
+			fields["error_code"] = code
+		}
+		if reason := safeErrorToken(root["reason"], safeBackendErrorReasons); reason != "" {
+			fields["error_reason"] = reason
+		}
+		if status, ok := safeHTTPStatus(root["status_code"]); ok {
+			fields["status_code"] = status
+		}
+		if retryable, ok := root["retryable"].(bool); ok {
+			fields["retryable"] = retryable
+		}
+	}
+	return fields
+}
+
+func safeErrorToken(value any, allowed map[string]struct{}) string {
+	token, ok := value.(string)
+	if !ok {
+		return ""
+	}
+	if _, ok := allowed[token]; !ok {
+		return ""
+	}
+	return token
+}
+
+func safeHTTPStatus(value any) (int, bool) {
+	var status int
+	switch number := value.(type) {
+	case int:
+		status = number
+	case int32:
+		status = int(number)
+	case int64:
+		status = int(number)
+	case float64:
+		if number != float64(int(number)) {
+			return 0, false
+		}
+		status = int(number)
+	case json.Number:
+		parsed, err := number.Int64()
+		if err != nil {
+			return 0, false
+		}
+		status = int(parsed)
+	default:
+		return 0, false
+	}
+	return status, status >= 100 && status <= 599
 }
 
 // NormalizeCallToolResult extracts structured or JSON-decoded data from an MCP CallToolResult
